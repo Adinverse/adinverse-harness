@@ -1,19 +1,26 @@
 """The job report, in adin's style: a short text block or one JSON object."""
 import json
 
+from .chunks import DONE
+
 MAX_LINES = 40
 HEADERS = {"green": "GREEN", "red": "RED", "ask": "NEEDS ANSWER", "server_down": "SERVER DOWN",
            "busy": "GPU BUSY", "env_broken": "ENV BROKEN", "interrupted": "INTERRUPTED"}
-ICONS = {"green": "✓", "gave_up": "✗", "asked": "?"}
+ICONS = {"green": "✓", "fixed_by_hand": "✓", "gave_up": "✗", "asked": "?"}
+FINAL_GOAL = "make the final check pass: "
 
 
 def tries(chunk) -> int:
     """adin attempts that reached the model; infra waits (server down, busy) do not count."""
-    return sum(a.get("kind") != "infra" for a in chunk.attempts)
+    return len(chunk.runs())
 
 
-def remaining(res) -> list:
-    return [c for c in res.chunks if c.status != "green"]
+def remaining(res) -> list[dict]:
+    """What is left to do: unfinished chunks, or the final check when every chunk is done."""
+    left = [{"n": c.n, "goal": c.goal} for c in res.chunks if c.status not in DONE]
+    if not left and res.chunks and res.outcome == "red":
+        left = [{"n": "final", "goal": FINAL_GOAL + res.check}]
+    return left
 
 
 def to_dict(res) -> dict:
@@ -22,7 +29,7 @@ def to_dict(res) -> dict:
         "branch": res.branch, "worktree": res.worktree, "diff_path": res.diff_path,
         "chunks": [{"n": c.n, "goal": c.goal, "outcome": c.status, "attempts": tries(c)}
                    for c in res.chunks],
-        "remaining": [{"n": c.n, "goal": c.goal} for c in remaining(res)],
+        "remaining": remaining(res),
         "question": res.question, "note": res.note, "seconds": round(res.seconds, 1),
     }
 
@@ -59,7 +66,7 @@ def render_text(res) -> str:
     tail += [f"branch: {res.branch}", f"worktree: {res.worktree}", f"diff: {res.diff_path}"]
     rest = []
     if res.outcome == "red":
-        rest = [f"remaining: {c.n} {_one_line(c.goal, 80)}" for c in remaining(res)]
+        rest = [f"remaining: {r['n']} {_one_line(r['goal'], 80)}" for r in remaining(res)]
     budget = MAX_LINES - 1 - len(tail)
     rest = _fit(rest, max(budget - len(chunk_lines), budget // 2), "remaining")
     chunk_lines = _fit(chunk_lines, budget - len(rest), "chunks")

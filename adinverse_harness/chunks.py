@@ -6,6 +6,10 @@ turns them into clean `Chunk`s, dropping junk and bad references.
 from dataclasses import asdict, dataclass, field
 
 
+RUN_KINDS = ("execute", "replan")  # attempts entries that are `adin run` calls
+DONE = ("green", "fixed_by_hand")
+
+
 class BadDecomposition(Exception):
     pass
 
@@ -25,6 +29,10 @@ class Chunk:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    def runs(self) -> list[dict]:
+        """The attempts that were `adin run` calls (not infra waits or rung markers)."""
+        return [a for a in self.attempts if a.get("kind") in RUN_KINDS]
 
     @classmethod
     def from_dict(cls, d: dict) -> "Chunk":

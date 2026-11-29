@@ -81,6 +81,11 @@ class Workspace:
         _git(["add", "-A", "-N", *spec], self.path)
         return _git(["diff", "--no-ext-diff", "--no-color", self.base, *spec], self.path)
 
+    def diff_range(self, rev: str) -> str:
+        """Committed changes rev..HEAD (provisioned paths left out)."""
+        return _git(["diff", "--no-ext-diff", "--no-color", rev, "HEAD",
+                     *_pathspec(self.excluded)], self.path)
+
     def commits_since(self, rev: str) -> list[str]:
         return _git(["rev-list", "--reverse", f"{rev}..HEAD"], self.path).split()
 

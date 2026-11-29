@@ -1,4 +1,5 @@
 """One harness job: worktree, baseline, decompose, chunks in order, final check, report."""
+import json
 import re
 import shlex
 import subprocess
@@ -6,8 +7,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import adin, chunks as chunks_mod, paths, record, workspace
-from .chunks import BadDecomposition, Chunk
+from . import adin, chunks as chunks_mod, paths, record, report, workspace
+from .chunks import RUN_KINDS, BadDecomposition, Chunk
 
 EXIT_CODES = {"green": 0, "red": 1, "server_down": 2, "ask": 3, "env_broken": 4, "busy": 5,
               "interrupted": 130}
@@ -43,6 +44,11 @@ class JobResult:
     question: str | None = None
     note: str = ""
     seconds: float = 0.0
+    check: str = ""  # the job's final check (the report names it when only it is left)
+
+
+class NoSuchJob(Exception):
+    """resume_job was given an id with no state.json."""
 
 
 def run_check(cmd: str, cwd: Path) -> tuple[int | None, str]:
@@ -121,7 +127,33 @@ class _Job:
             "infra_retries": self.infra_retries,
             "status": self.status, "last_run_id": self.last_run_id,
             "last_commit": self.last_commit, "baseline": self.baseline,
+            "question": self.question, "plan_paths": self.plan_paths,
         })
+
+    @classmethod
+    def load(cls, job_id: str, clock, sleep) -> "_Job":
+        """Rebuild a job from its state.json (deadline restarts from now)."""
+        try:
+            st = record.load_state(job_id)
+        except FileNotFoundError:
+            raise NoSuchJob(f"no job {job_id}") from None
+        cfg = JobConfig(**{**st["cfg"], "cwd": Path(st["cfg"]["cwd"])})
+        w = st["workspace"]
+        ws = workspace.Workspace(
+            source=Path(w["source"]), path=Path(w["path"]), branch=w["branch"], base=w["base"],
+            subdir=w["subdir"],
+            excluded=workspace.read_excluded(job_id) or list(w.get("excluded", [])))
+        job = cls(cfg, job_id, ws, clock, sleep)
+        job.chunks = [Chunk.from_dict(d) for d in st["chunks"]]
+        job.parents = [Chunk.from_dict(d) for d in st.get("parents", [])]
+        job.index = st["index"]
+        job.infra_retries = st.get("infra_retries", 0)
+        job.status = st["status"]
+        job.last_run_id, job.last_commit = st.get("last_run_id"), st.get("last_commit")
+        job.baseline = st.get("baseline", "")
+        job.question = st.get("question")
+        job.plan_paths = dict(st.get("plan_paths") or {})
+        return job
 
     def chunk_row(self, chunk: Chunk) -> None:
         record.append_dataset({
@@ -129,19 +161,27 @@ class _Job:
             "check": chunk.check, "needs_thinking": chunk.needs_thinking,
             "outcome": chunk.status, "attempts": chunk.attempts,
             "plan_path": self.plan_paths.get(chunk.n),
-            "run_ids": [a.get("run_id") for a in chunk.attempts if a.get("kind") != "infra"],
+            "run_ids": [a.get("run_id") for a in chunk.runs()],
         })
+
+    def result(self, outcome: str, note: str = "", exit_code: int | None = None) -> JobResult:
+        """A JobResult for the job as it stands; records nothing (finish() does)."""
+        return JobResult(
+            job_id=self.job_id, outcome=outcome,
+            exit_code=EXIT_CODES[outcome] if exit_code is None else exit_code,
+            chunks=self.chunks, branch=self.ws.branch, worktree=str(self.ws.path),
+            diff_path=str(self.dir / "diff"), question=self.question, note=note,
+            seconds=self.clock() - self.start, check=self.cfg.check,
+        )
+
+    def refuse(self, note: str) -> JobResult:
+        """Exit 4 for a resume that cannot go on; the job and its files stay as they were."""
+        return self.result(self.status, note, exit_code=4)
 
     def finish(self, outcome: str, note: str = "") -> JobResult:
         self.status = outcome
-        diff_path = self.dir / "diff"
-        diff_path.write_text(self.ws.diff())
-        res = JobResult(
-            job_id=self.job_id, outcome=outcome, exit_code=EXIT_CODES[outcome],
-            chunks=self.chunks, branch=self.ws.branch, worktree=str(self.ws.path),
-            diff_path=str(diff_path), question=self.question, note=note,
-            seconds=self.clock() - self.start,
-        )
+        (self.dir / "diff").write_text(self.ws.diff())
+        res = self.result(outcome, note)
         self.save_state()
         record.save_final(self.job_id, res)
         record.append_dataset({
@@ -216,22 +256,37 @@ def _decompose(job: _Job) -> str | None:
     return None
 
 
+def _resume_run(run_id: str, answer: str, repo: Path, *, label: str,
+                timeout_s: int) -> adin.AdinResult:
+    """`adin run --resume` for _call; the resumed run keeps its own saved timeout."""
+    return adin.resume(run_id, answer, repo, label=label)
+
+
 def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
-             kind: str = "execute") -> adin.AdinResult:
+             kind: str = "execute", answer: str | None = None) -> adin.AdinResult:
     """One `adin run` of the chunk (after any infra retries), recorded as chunks/<n>/attempts/<k>.json.
 
+    With `answer`, it is `adin run --resume <last run> --answer ...` instead (same rung).
     An infra result that outlasted the wait is already on chunk.attempts as kind "infra".
     """
-    res = _call(job, adin.run, chunk.goal, chunk.check, job.ws.cwd, chunk=chunk,
-                brief_file=job.brief_file, plan_file=plan_file, label=f"{job.job_id}/{chunk.n}")
+    label = f"{job.job_id}/{chunk.n}"
+    if answer is None:
+        res = _call(job, adin.run, chunk.goal, chunk.check, job.ws.cwd, chunk=chunk,
+                    brief_file=job.brief_file, plan_file=plan_file, label=label)
+    else:
+        res = _call(job, _resume_run, job.last_run_id, answer, job.ws.cwd, chunk=chunk,
+                    label=label)
     if res.exit_code in INFRA:
         return res
-    k = sum(a.get("kind") != "infra" for a in chunk.attempts) + 1
+    k = len(chunk.runs()) + 1
     record.save_attempt(job.job_id, chunk, k, res)
-    chunk.attempts.append({
+    entry = {
         "k": k, "kind": kind, "run_id": res.data.get("run_id"), "exit_code": res.exit_code,
         "outcome": res.data.get("outcome"), "plan_file": str(plan_file) if plan_file else None,
-    })
+    }
+    if answer is not None:
+        entry.update(resumed=True, answer=answer)
+    chunk.attempts.append(entry)
     if res.data.get("run_id"):
         job.last_run_id = res.data["run_id"]
     return res
@@ -295,8 +350,7 @@ def _settle(job: _Job, chunk: Chunk, res: adin.AdinResult) -> str | None:
     """Outcome of a run that ends the chunk (green | ask | infra), or None when it was red."""
     if res.ok:
         sha = job.ws.commit(f"harness {chunk.n}: {chunk.goal[:60]}")
-        if sha:
-            job.last_commit = sha
+        job.last_commit = job.ws.head()
         chunk.attempts[-1]["commit"] = sha
         chunk.status = "green"
         job.save_state()
@@ -318,16 +372,44 @@ def _is_child(chunk: Chunk) -> bool:
     return "." in chunk.n
 
 
-def _run_chunk(job: _Job, chunk: Chunk) -> str:
+def _used_rungs(chunk: Chunk) -> set[str]:
+    """Ladder rungs this chunk already spent ("execute", "replan", "split").
+
+    A run that asked (exit 3) has not spent its rung until the answered run comes back.
+    """
+    used = set()
+    for a in chunk.attempts:
+        if a.get("kind") == "rung":
+            used.add(a["rung"])
+        elif a.get("kind") in RUN_KINDS and a.get("exit_code") != 3:
+            used.add(a["kind"])
+    return used
+
+
+def _last_report(job: _Job, chunk: Chunk) -> dict:
+    """The adin report of the chunk's last run, read back from its attempts/<k>.json."""
+    runs = chunk.runs()
+    if not runs:
+        return {}
+    p = record.chunk_dir(job.job_id, chunk.n) / "attempts" / f"{runs[-1]['k']}.json"
+    try:
+        data = json.loads(p.read_text()).get("report")
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _run_chunk(job: _Job, chunk: Chunk, answer: str | None = None) -> str:
     """Run one chunk to an outcome: green | red | ask | server_down | busy | split.
 
     Red goes up the recovery ladder, each rung at most once: replan, split (top-level
     chunks only; depth 1), give up. "split" means job.chunks[job.index] is now the
-    first child and the chunk itself moved to job.parents.
+    first child and the chunk itself moved to job.parents. Rungs already spent (on a
+    resumed job) are skipped; `answer` first resumes the run that asked.
     """
     cfg = job.cfg
     chunk.status = "running"
-    if chunk.check != cfg.check and not chunk.keep_green:
+    if not chunk.runs() and chunk.check != cfg.check and not chunk.keep_green:
         rc, _ = run_check(chunk.check, job.ws.cwd)
         if rc == 0:  # already green: it proves nothing, use the final check
             chunk.check = cfg.check
@@ -339,32 +421,47 @@ def _run_chunk(job: _Job, chunk: Chunk) -> str:
         job.save_state()
         return infra
 
-    plan_file = None
-    if chunk.needs_thinking:
-        plan_file, infra = _think(job, chunk)
-        if infra:
-            return pending(infra)
-    res = _attempt(job, chunk, plan_file)
-    job.save_state()
-    outcome = _settle(job, chunk, res)
-    if outcome:
-        return outcome
-
-    # a. replan with the failure, then execute again
-    brief = _failure_brief(job, chunk, res.data, "replan-brief.md")
-    plan_file, infra = _think(job, chunk, brief, "replan", "replan-plan.md")
-    if infra:
-        return pending(infra)
-    if plan_file is not None:
-        res = _attempt(job, chunk, plan_file, "replan")
+    def run(plan_file: Path | None, kind: str, ans: str | None = None) -> tuple[str | None, dict]:
+        res = _attempt(job, chunk, plan_file, kind, ans)
         job.save_state()
-        outcome = _settle(job, chunk, res)
+        return _settle(job, chunk, res), res.data
+
+    data = _last_report(job, chunk)  # the last red run's report, for the replan / split briefs
+    if answer is not None:
+        asked = chunk.runs()[-1]
+        plan = asked.get("plan_file")
+        outcome, data = run(Path(plan) if plan else None, asked["kind"], answer)
+        if outcome:
+            return outcome
+    used = _used_rungs(chunk)
+
+    if "execute" not in used:
+        plan_file = None
+        if chunk.needs_thinking:
+            plan_file, infra = _think(job, chunk)
+            if infra:
+                return pending(infra)
+        outcome, data = run(plan_file, "execute")
         if outcome:
             return outcome
 
+    # a. replan with the failure, then execute again
+    if "replan" not in used:
+        brief = _failure_brief(job, chunk, data, "replan-brief.md")
+        plan_file, infra = _think(job, chunk, brief, "replan", "replan-plan.md")
+        if infra:
+            return pending(infra)
+        if plan_file is None:
+            chunk.attempts.append({"kind": "rung", "rung": "replan", "outcome": "no_plan"})
+            job.save_state()
+        else:
+            outcome, data = run(plan_file, "replan")
+            if outcome:
+                return outcome
+
     # b. split into 2-4 children, run in its place (children are never split again)
-    if not _is_child(chunk):
-        brief = _failure_brief(job, chunk, res.data, "split-brief.md")
+    if "split" not in used and not _is_child(chunk):
+        brief = _failure_brief(job, chunk, data, "split-brief.md")
         children, infra = _split(job, chunk, brief)
         if infra:
             return pending(infra)
@@ -374,6 +471,7 @@ def _run_chunk(job: _Job, chunk: Chunk) -> str:
             job.chunks[job.index:job.index + 1] = children
             job.save_state()
             return "split"
+        chunk.attempts.append({"kind": "rung", "rung": "split", "outcome": "no_split"})
 
     # c. give up: later chunks may depend on this one, so the job stops here
     chunk.status = "gave_up"
@@ -388,7 +486,7 @@ def _settle_parent(job: _Job, chunk: Chunk) -> None:
         return
     parent_n = chunk.n.rsplit(".", 1)[0]
     parent = next((p for p in job.parents if p.n == parent_n), None)
-    if parent is None:
+    if parent is None or parent.status != "split":  # already settled (e.g. a child gave up)
         return
     if chunk.status == "gave_up":
         parent.status = "gave_up"
@@ -404,16 +502,20 @@ def _settle_parent(job: _Job, chunk: Chunk) -> None:
 
 
 def _red_note(chunk: Chunk) -> str:
-    runs = [a for a in chunk.attempts if a.get("kind") != "infra"]
+    runs = chunk.runs()
     last = runs[-1] if runs else {}
     return f"chunk {chunk.n} gave up (adin exit {last.get('exit_code')}, {last.get('outcome')})"
 
 
-def _run_from_index(job: _Job) -> str:
-    """Run job.chunks from job.index; index stays on the chunk that stopped the job."""
+def _run_from_index(job: _Job, answer: str | None = None) -> str:
+    """Run job.chunks from job.index; index stays on the chunk that stopped the job.
+
+    `answer` goes to the first chunk (the one that asked).
+    """
     while job.index < len(job.chunks):
         chunk = job.chunks[job.index]
-        outcome = _run_chunk(job, chunk)
+        outcome = _run_chunk(job, chunk, answer)
+        answer = None
         if outcome == "split":
             continue
         _settle_parent(job, chunk)
@@ -433,39 +535,77 @@ def _stop_note(job: _Job, outcome: str) -> str:
     return f"stopped at chunk {chunk.n}"
 
 
-def _run_chunks(job: _Job) -> JobResult:
-    try:
+def _has_gap(job: _Job) -> bool:
+    return any(c.n == "gap" or c.n.startswith("gap.") for c in job.chunks + job.parents)
+
+
+def _finish_checked(job: _Job, rc: int | None) -> JobResult:
+    """Finish on a final check the harness just ran (rc)."""
+    if rc != 0:
+        return job.finish("red", f"final check `{job.cfg.check}` still red after the gap "
+                                 f"chunk (exit {rc})")
+    if not job.ws.diff().strip():
+        return job.finish("red", "no change: every chunk was green but the branch diff is empty")
+    # the only green exit: a harness-run final check just passed, and the diff is non-empty
+    return job.finish("green")
+
+
+def _complete(job: _Job, answer: str | None = None) -> JobResult:
+    """Chunks from job.index, then the gap chunk (once) while the final check is red."""
+    outcome = _run_from_index(job, answer)
+    if outcome != "green":
+        return job.finish(outcome, _stop_note(job, outcome))
+    rc, _ = run_check(job.cfg.check, job.ws.cwd)
+    if rc != 0 and not _has_gap(job):
+        gap = Chunk(n="gap", goal="Make the check pass: " + job.cfg.task, check=job.cfg.check,
+                    needs_thinking=True, keep_green=False)
+        job.chunks.append(gap)
+        outcome = _run_from_index(job)
+        if outcome != "green":
+            return job.finish(outcome, _stop_note(job, outcome))
+        # a split gap's children carry the model's own checks, so green children prove
+        # nothing: re-run the final check
+        rc, _ = run_check(job.cfg.check, job.ws.cwd)
+    return _finish_checked(job, rc)
+
+
+def _body(job: _Job, answer: str | None = None) -> JobResult:
+    """Whatever the job still lacks: provision + baseline, decomposition, then the chunks."""
+    if not job.baseline:
+        try:
+            workspace.provision(job.ws)
+        except workspace.EnvBroken as e:
+            return job.finish("env_broken", str(e))
+        rc, out = run_check(job.cfg.check, job.ws.cwd)
+        if env_broken(rc, out, job.cfg.check):
+            return job.finish("env_broken", f"baseline check `{job.cfg.check}` could not run "
+                                            f"(exit {rc}): {out.strip()[-500:]}")
+        job.baseline = "green" if rc == 0 else "red"
+        job.save_state()
+    if not job.chunks:
         infra = _decompose(job)
         if infra:
             return job.finish(infra, "adin unavailable during decomposition")
         job.save_state()
-        outcome = _run_from_index(job)
-        if outcome != "green":
-            return job.finish(outcome, _stop_note(job, outcome))
+    return _complete(job, answer)
 
-        rc, _ = run_check(job.cfg.check, job.ws.cwd)
-        if rc != 0:
-            gap = Chunk(n="gap", goal="Make the check pass: " + job.cfg.task, check=job.cfg.check,
-                        needs_thinking=True, keep_green=False)
-            job.chunks.append(gap)
-            outcome = _run_from_index(job)
-            if outcome != "green":
-                return job.finish(outcome, _stop_note(job, outcome))
-            # a split gap's children carry the model's own checks, so green children prove
-            # nothing: re-run the final check
-            rc, _ = run_check(job.cfg.check, job.ws.cwd)
-        if rc != 0:
-            return job.finish("red", f"final check `{job.cfg.check}` still red after the gap "
-                                     f"chunk (exit {rc})")
+
+def _unrun(job: _Job) -> None:
+    for c in job.chunks:
+        if c.status == "running":
+            c.status = "pending"
+
+
+def _guarded(job: _Job, body) -> JobResult:
+    """body() with the job timeout and Ctrl-C turned into a finished (recorded) job."""
+    try:
+        return body()
     except _TimedOut:
-        for c in job.chunks:
-            if c.status == "running":
-                c.status = "pending"
+        _unrun(job)
         return job.finish("red", "job timed out")
-    # the only green exit: a harness-run final check just passed, and the diff is non-empty
-    if not job.ws.diff().strip():
-        return job.finish("red", "no change: every chunk was green but the branch diff is empty")
-    return job.finish("green")
+    except KeyboardInterrupt:
+        _unrun(job)
+        return job.finish("interrupted", f"interrupted; worktree left at {job.ws.path}")
 
 
 def run_job(cfg: JobConfig, *, sleep=time.sleep, clock=time.monotonic) -> JobResult:
@@ -475,17 +615,68 @@ def run_job(cfg: JobConfig, *, sleep=time.sleep, clock=time.monotonic) -> JobRes
     job = _Job(cfg, job_id, ws, clock, sleep)
     record.save_task(job_id, cfg, ws)
     job.save_state()
+    return _guarded(job, lambda: _body(job))
+
+
+def _hand_fix(job: _Job, chunk: Chunk | None) -> JobResult:
+    """Claude's commits since the last harness commit fix `chunk` (None: the final check)."""
+    since = job.last_commit or job.ws.base
+    if not job.ws.commits_since(since):
+        return job.refuse(f"commit your fix in {job.ws.path} first")
+    check = chunk.check if chunk else job.cfg.check
     try:
-        try:
-            workspace.provision(ws)
-        except workspace.EnvBroken as e:
-            return job.finish("env_broken", str(e))
-        rc, out = run_check(cfg.check, ws.cwd)
-        if env_broken(rc, out, cfg.check):
-            return job.finish("env_broken", f"baseline check `{cfg.check}` could not run "
-                                            f"(exit {rc}): {out.strip()[-500:]}")
-        job.baseline = "green" if rc == 0 else "red"
+        rc, _ = run_check(check, job.ws.cwd)
+    except KeyboardInterrupt:  # nothing accepted yet: the job stays as it was
+        return job.result("interrupted", "interrupted before your fix was checked; job unchanged")
+    if rc != 0:
+        return job.result("red", f"check `{check}` still red after your commits (exit {rc}); "
+                                 "nothing recorded")
+    if chunk is None and not job.ws.diff().strip():
+        return job.result("red", "no change: the branch diff is empty; nothing recorded")
+
+    def accept() -> JobResult:
+        record.append_dataset({
+            "kind": "claude_fix", "job_id": job.job_id, "chunk": chunk.n if chunk else "final",
+            "goal": chunk.goal if chunk else report.FINAL_GOAL + job.cfg.check,
+            "diff": job.ws.diff_range(since),
+        })
+        job.last_commit = job.ws.head()
+        if chunk is None:
+            return _finish_checked(job, rc)
+        chunk.status = "fixed_by_hand"
+        job.index += 1
+        job.status = "running"
         job.save_state()
-        return _run_chunks(job)
-    except KeyboardInterrupt:
-        return job.finish("interrupted", f"interrupted; worktree left at {ws.path}")
+        return _complete(job)
+
+    return _guarded(job, accept)
+
+
+def resume_job(job_id: str, answer: str | None = None, *, sleep=time.sleep,
+               clock=time.monotonic) -> JobResult:
+    """Continue a stopped job: after a question (`answer`), a hand fix, an interrupt or infra.
+
+    Refusals come back with exit 4 and change nothing. Raises NoSuchJob for an unknown id.
+    """
+    job = _Job.load(job_id, clock, sleep)
+    chunk = job.chunks[job.index] if job.index < len(job.chunks) else None
+    if job.status == "ask":
+        if not (answer or "").strip():
+            return job.refuse("--answer is required")
+        if not job.last_run_id:
+            return job.refuse("nothing to resume (adin gave no run id to answer)")
+        job.question = None
+    elif job.status not in ("red", "interrupted", "server_down", "busy"):
+        return job.refuse(f"nothing to resume (job is {job.status})")
+    elif chunk is not None and chunk.status == "gave_up":
+        return _hand_fix(job, chunk)
+    elif chunk is None and job.chunks and job.status == "red":
+        return _hand_fix(job, None)  # every chunk done, the final check stayed red
+    else:
+        answer = None
+        for c in job.chunks:
+            if c.status in ("running", "asked"):
+                c.status = "pending"
+    job.status = "running"
+    job.save_state()
+    return _guarded(job, lambda: _body(job, answer))
