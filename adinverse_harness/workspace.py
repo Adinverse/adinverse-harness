@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from adinverse_harness import paths
 
@@ -107,6 +107,18 @@ def _dirty_entries(source: Path) -> list[str]:
     return out
 
 
+def _within(p: Path, root: Path) -> bool:
+    return p == root or root in p.parents
+
+
+def _dst_ok(dst: Path, root: Path) -> bool:
+    """dst's directory, with symlinked ancestors resolved, lies inside root.
+
+    Guards against writing (or unlinking) through a just-made link into the source.
+    """
+    return _within(dst.parent.resolve(), root.resolve())
+
+
 def _copy_path(src: Path, dst: Path) -> None:
     if dst.is_symlink() or dst.is_file():
         dst.unlink()
@@ -122,6 +134,8 @@ def _copy_path(src: Path, dst: Path) -> None:
 def _apply_snapshot(source: Path, worktree: Path, rels: list[str]) -> None:
     for rel in dict.fromkeys(rels):
         src, dst = source / rel, worktree / rel
+        if not _dst_ok(dst, worktree):
+            continue
         if src.is_symlink() or src.is_file():
             _copy_path(src, dst)
         elif not src.exists():
@@ -195,7 +209,7 @@ def _scan(source: Path) -> tuple[list[str], list[str]]:
 
 def _link(ws: Workspace, rel: str) -> bool:
     src, dst = ws.source / rel, ws.path / rel
-    if not src.exists() or dst.exists() or dst.is_symlink():
+    if not src.exists() or dst.exists() or dst.is_symlink() or not _dst_ok(dst, ws.path):
         return False
     dst.parent.mkdir(parents=True, exist_ok=True)
     os.symlink(src, dst)
@@ -204,13 +218,27 @@ def _link(ws: Workspace, rel: str) -> bool:
 
 def _copy(ws: Workspace, rel: str) -> bool:
     src, dst = ws.source / rel, ws.path / rel
-    if not src.exists():
+    if not src.exists() or not _dst_ok(dst, ws.path):
         return False
     if src.is_dir() and not src.is_symlink():
+        if dst.is_symlink():  # never copy through a link into its target
+            return False
         shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
     else:
         _copy_path(src, dst)
     return True
+
+
+def _config_rel(ws: Workspace, raw: object) -> str:
+    """A harness.json path, confined to the source tree and the worktree."""
+    pure = PurePosixPath(str(raw)) if isinstance(raw, str) else None
+    if pure is None or not raw or pure.is_absolute() or ".." in pure.parts:
+        raise EnvBroken(f"harness.json: path {raw!r} must be relative and inside the repo")
+    rel = pure.as_posix()
+    # the final component may itself be a symlink (e.g. a shared store); its ancestors may not escape
+    if not _dst_ok(ws.source / rel, ws.source) or not _dst_ok(ws.path / rel, ws.path):
+        raise EnvBroken(f"harness.json: path {raw!r} resolves outside the repo")
+    return rel
 
 
 def provision(ws: Workspace) -> list[str]:
@@ -222,8 +250,8 @@ def provision(ws: Workspace) -> list[str]:
             cfg = json.loads(cfg_path.read_text())
         except json.JSONDecodeError as e:
             raise EnvBroken(f"{cfg_path}: invalid JSON: {e}") from None
-        links += [str(p).strip("/") for p in cfg.get("link", [])]
-        copies += [str(p).strip("/") for p in cfg.get("copy", [])]
+        links += [_config_rel(ws, p) for p in cfg.get("link", [])]
+        copies += [_config_rel(ws, p) for p in cfg.get("copy", [])]
         setup = cfg.get("setup")
 
     done: list[str] = []

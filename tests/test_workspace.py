@@ -158,6 +158,41 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("shared", ws.diff())
         self.assertIn("chunk work", ws.diff())
 
+    def test_provision_never_writes_through_a_link_into_source(self):
+        repo = make_repo({".gitignore": ".adin/\nconfig/\n", "a.txt": "a\n"})
+        (repo / ".adin").mkdir()
+        (repo / ".adin" / ".env.local").write_text("KEEP=1\n")
+        (repo / "config").mkdir()
+        (repo / "config" / ".env").write_text("KEEP=2\n")
+        (repo / ".adin" / "harness.json").write_text(
+            json.dumps({"link": ["config"], "copy": ["config/.env"]}))
+        ws = workspace.create(repo, "job11")
+        done = workspace.provision(ws)
+        self.assertIn("link .adin", done)
+        self.assertIn("link config", done)
+        self.assertNotIn("copy .adin/.env.local", done)
+        self.assertNotIn("copy config/.env", done)
+        self.assertEqual((repo / ".adin" / ".env.local").read_text(), "KEEP=1\n")
+        self.assertEqual((repo / "config" / ".env").read_text(), "KEEP=2\n")
+
+    def test_harness_json_paths_must_stay_inside_repo(self):
+        outside = Path(tempfile.mkdtemp(prefix="harness-outside-"))
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / "x").write_text("secret\n")
+        repo = make_repo({".gitignore": ".adin/\n", "a.txt": "a\n"})
+        (repo / ".adin").mkdir()
+        (repo / "escape").symlink_to(outside)
+        bad = ["../" + outside.name + "/x", str(outside / "x"), "escape/x"]
+        for i, entry in enumerate(bad):
+            for key in ("link", "copy"):
+                with self.subTest(entry=entry, key=key):
+                    (repo / ".adin" / "harness.json").write_text(json.dumps({key: [entry]}))
+                    ws = workspace.create(repo, f"job12-{i}-{key}")
+                    with self.assertRaises(workspace.EnvBroken):
+                        workspace.provision(ws)
+                    self.assertEqual((outside / "x").read_text(), "secret\n")
+                    self.assertFalse((ws.path.parent / outside.name).exists())
+
     def test_commit_and_diff(self):
         repo = make_repo({"a.txt": "a\n"})
         ws = workspace.create(repo, "job8")
