@@ -72,6 +72,18 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(status(repo), before)
         self.assertEqual(git(repo, "rev-parse", "HEAD").strip(), source_head)
 
+    def test_create_never_writes_the_source_index(self):
+        repo = make_repo({"a.txt": "a\n", "b.txt": "b\n"})
+        (repo / "b.txt").write_text("changed\n")  # dirty, so the snapshot runs `git status`
+        index = repo / ".git" / "index"
+        old = index.stat().st_mtime_ns
+        later = old + 5_000_000_000
+        os.utime(repo / "a.txt", ns=(later, later))  # same content, stale stat: status would refresh
+        before = index.read_bytes()
+        workspace.create(repo, "jobi")
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(index.stat().st_mtime_ns, old)
+
     def test_run_from_subdir(self):
         repo = make_repo({"pkg/m.py": "x = 1\n"})
         ws = workspace.create(repo / "pkg", "job3")

@@ -99,7 +99,9 @@ class Workspace:
 
 def _dirty_entries(source: Path, spec: list[str] | None = None) -> list[str]:
     """Paths (relative to toplevel) that differ from HEAD, incl. untracked non-ignored."""
-    raw = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all", *(spec or [])], source)
+    # --no-optional-locks: status must not refresh (write) the submitter's .git/index
+    raw = _git(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                *(spec or [])], source)
     fields = raw.split("\0")
     out: list[str] = []
     i = 0
