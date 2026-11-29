@@ -92,10 +92,14 @@ class Workspace:
     def head(self) -> str:
         return _git(["rev-parse", "HEAD"], self.path).strip()
 
+    def dirty(self) -> list[str]:
+        """Uncommitted changes in the worktree (provisioned paths left out)."""
+        return _dirty_entries(self.path, _pathspec(self.excluded))
 
-def _dirty_entries(source: Path) -> list[str]:
+
+def _dirty_entries(source: Path, spec: list[str] | None = None) -> list[str]:
     """Paths (relative to toplevel) that differ from HEAD, incl. untracked non-ignored."""
-    raw = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], source)
+    raw = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all", *(spec or [])], source)
     fields = raw.split("\0")
     out: list[str] = []
     i = 0

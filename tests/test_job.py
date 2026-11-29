@@ -239,6 +239,28 @@ class JobTests(JobCase):
         self.assertEqual(res.exit_code, 1)
         self.assertIn("no change", res.note)
 
+    def test_dirty_worktree_at_finish_is_red(self):
+        repo = calc_repo()
+        check = FINAL + " && touch stray.txt"
+        res = self.run_job([decompose([{"goal": "fix calc", "check": check}]),
+                            green_run("r1", {"calc.py": FIXED})], repo, check=check)
+        self.assertEqual((res.outcome, res.exit_code), ("red", 1))
+        self.assertIn("stray.txt", res.note)
+        self.assertNotIn("calc.py", res.note)
+
+    def test_unrestored_files_end_the_job_red(self):
+        repo = calc_repo()
+        script = [decompose(ONE_CHUNK),
+                  {"cmd": "run", "exit": 1, "write": {"calc.py": HALF},
+                   "json": {"run_id": "r1", "outcome": "red", "unrestored": ["calc.py"]}}]
+        res = self.run_job(script, repo)
+        self.assertEqual((res.outcome, res.exit_code), ("red", 1))
+        self.assertIn("could not restore", res.note)
+        self.assertIn("calc.py", res.note)
+        self.assertEqual(res.chunks[0].attempts[-1]["unrestored"], ["calc.py"])
+        self.assertEqual(res.chunks[0].status, "pending")
+        self.assertEqual(len(self.calls), 2)  # no replan on top of unrestored edits
+
     def test_red_chunk_gives_up_and_lists_remaining(self):
         repo = calc_repo()
         script = [decompose(TWO_CHUNKS),
@@ -704,6 +726,32 @@ class ResumeTests(JobCase):
         self.assertIn(f"commit your fix in {res.worktree} first", res.note)
         self.assertEqual(self.state["status"], "red")
         self.assertEqual(len(self.rows("job")), 1)
+
+    def test_resume_refuses_dirty_worktree(self):
+        repo = calc_repo()
+        res = self.run_job(GIVE_UP_FIRST + [green_run("r3", {"calc.py": FIXED})], repo)
+        wt = Path(res.worktree)
+        commit_in(wt, {"notes.txt": "n\n"})
+        (wt / "calc.py").write_text(FIXED)  # the real fix, never committed
+        (wt / "stray.txt").write_text("s\n")
+        res = self.resume(res.job_id)
+        self.assertEqual(res.exit_code, 4)
+        self.assertIn(f"commit or discard your changes in {wt} first", res.note)
+        self.assertIn("calc.py", res.note)
+        self.assertIn("stray.txt", res.note)
+        self.assertEqual(self.state["status"], "red")
+        self.assertEqual(self.rows("claude_fix"), [])
+        self.assertEqual(len(self.calls), 5)
+
+    def test_resume_refuses_dirty_worktree_after_interrupt(self):
+        repo = calc_repo()
+        with mock.patch.object(job.adin, "run", side_effect=KeyboardInterrupt):
+            res = self.run_job([decompose(TWO_CHUNKS)], repo)
+        (Path(res.worktree) / "calc.py").write_text(HALF)  # half-finished model edit
+        res = self.resume(res.job_id)
+        self.assertEqual(res.exit_code, 4)
+        self.assertIn("commit or discard your changes", res.note)
+        self.assertEqual(self.state["status"], "interrupted")
 
     def test_resume_nothing_to_resume(self):
         repo = calc_repo()

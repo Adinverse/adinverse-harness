@@ -193,6 +193,19 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertEqual((outside / "x").read_text(), "secret\n")
                     self.assertFalse((ws.path.parent / outside.name).exists())
 
+    def test_dirty_lists_changes_but_not_provisioned_paths(self):
+        repo = make_repo({".gitignore": ".adin/\n", "a.txt": "a\n"})
+        (repo / "shared").mkdir()
+        (repo / ".adin").mkdir()
+        (repo / ".adin" / "harness.json").write_text(json.dumps({"link": ["shared"]}))
+        ws = workspace.create(repo, "jobd")
+        workspace.provision(ws)
+        self.assertIn("shared", ws.excluded)
+        self.assertEqual(ws.dirty(), [])
+        (ws.path / "a.txt").write_text("changed\n")
+        (ws.path / "new.txt").write_text("n\n")
+        self.assertEqual(sorted(ws.dirty()), ["a.txt", "new.txt"])
+
     def test_commit_and_diff(self):
         repo = make_repo({"a.txt": "a\n"})
         ws = workspace.create(repo, "job8")

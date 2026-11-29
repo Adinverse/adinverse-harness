@@ -102,6 +102,19 @@ class _TimedOut(Exception):
     """The job's timeout_s deadline passed before an adin call."""
 
 
+class _Stop(Exception):
+    """adin's answer ends the job here with `outcome` (the chunk goes back to pending)."""
+
+    def __init__(self, outcome: str, note: str):
+        super().__init__(note)
+        self.outcome, self.note = outcome, note
+
+
+def _files(paths_: list[str], n: int = 10) -> str:
+    more = f" (+{len(paths_) - n} more)" if len(paths_) > n else ""
+    return ", ".join(paths_[:n]) + more
+
+
 class _Job:
     def __init__(self, cfg: JobConfig, job_id: str, ws: workspace.Workspace, clock, sleep):
         self.cfg, self.job_id, self.ws = cfg, job_id, ws
@@ -294,9 +307,16 @@ def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
     if answer is not None:
         entry.update(resumed=True, answer=answer)
         job.pending_answer = None
+    unrestored = res.data.get("unrestored")
+    if isinstance(unrestored, list) and unrestored:
+        entry["unrestored"] = [str(u) for u in unrestored]
     chunk.attempts.append(entry)
     if res.data.get("run_id"):
         job.last_run_id = res.data["run_id"]
+    if entry.get("unrestored"):
+        job.save_state()
+        raise _Stop("red", f"adin could not restore {_files(entry['unrestored'])} in "
+                           f"{job.ws.path}: commit or discard them, then resume")
     return res
 
 
@@ -554,6 +574,10 @@ def _finish_checked(job: _Job, rc: int | None) -> JobResult:
                                  f"chunk (exit {rc})")
     if not job.ws.diff().strip():
         return job.finish("red", "no change: every chunk was green but the branch diff is empty")
+    dirty = job.ws.dirty()
+    if dirty:
+        return job.finish("red", f"uncommitted changes in {job.ws.path} are not on the branch: "
+                                 f"{_files(dirty)}")
     # the only green exit: a harness-run final check just passed, and the diff is non-empty
     return job.finish("green")
 
@@ -611,6 +635,9 @@ def _guarded(job: _Job, body) -> JobResult:
     except _TimedOut:
         _unrun(job)
         return job.finish("red", "job timed out")
+    except _Stop as e:
+        _unrun(job)
+        return job.finish(e.outcome, e.note)
     except KeyboardInterrupt as e:
         _unrun(job)
         note = f"interrupted; worktree left at {job.ws.path}"
@@ -689,12 +716,16 @@ def resume_job(job_id: str, answer: str | None = None, *, sleep=time.sleep,
             return job.refuse("--answer is required")
         if not job.last_run_id:
             return job.refuse("nothing to resume (adin gave no run id to answer)")
-        job.question = None
-        job.pending_answer = {"run_id": job.last_run_id, "answer": answer}
     elif job.status == "running" and _alive(job.saved_pid):
         return job.refuse(f"job is still running (pid {job.saved_pid})")
     elif job.status not in ("red", "interrupted", "server_down", "busy", "running"):
         return job.refuse(f"nothing to resume (job is {job.status})")
+    dirty = job.ws.dirty()
+    if dirty:  # the branch is what the job hands back: work that is not committed would be lost
+        return job.refuse(f"commit or discard your changes in {job.ws.path} first: {_files(dirty)}")
+    if job.status == "ask":
+        job.question = None
+        job.pending_answer = {"run_id": job.last_run_id, "answer": answer}
     elif chunk is not None and chunk.status == "gave_up":
         return _hand_fix(job, chunk)
     elif chunk is None and job.chunks and job.status == "red":
