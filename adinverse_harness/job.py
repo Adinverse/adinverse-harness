@@ -451,11 +451,18 @@ def _run_chunks(job: _Job) -> JobResult:
             outcome = _run_from_index(job)
             if outcome != "green":
                 return job.finish(outcome, _stop_note(job, outcome))
+            # a split gap's children carry the model's own checks, so green children prove
+            # nothing: re-run the final check
+            rc, _ = run_check(job.cfg.check, job.ws.cwd)
+        if rc != 0:
+            return job.finish("red", f"final check `{job.cfg.check}` still red after the gap "
+                                     f"chunk (exit {rc})")
     except _TimedOut:
         for c in job.chunks:
             if c.status == "running":
                 c.status = "pending"
         return job.finish("red", "job timed out")
+    # the only green exit: a harness-run final check just passed, and the diff is non-empty
     if not job.ws.diff().strip():
         return job.finish("red", "no change: every chunk was green but the branch diff is empty")
     return job.finish("green")

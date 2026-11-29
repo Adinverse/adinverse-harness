@@ -494,6 +494,22 @@ class LadderTests(JobCase):
         self.assertEqual([c.n for c in res.chunks], ["1", "gap.1", "gap.2"])
         self.assertEqual({p["n"]: p["status"] for p in self.state["parents"]}, {"gap": "green"})
 
+    def test_split_gap_green_children_but_final_red_is_red(self):
+        repo = calc_repo()
+        script = [decompose([{"goal": "fix total", "check": ADD_CHECK}]),
+                  green_run("r1", {"calc.py": HALF}),
+                  plan_entry("fix mul"), red_run("r2"),
+                  plan_entry("really fix mul"), red_run("r3"),
+                  decompose([{"goal": "write notes a", "check": "test -f notes-a.txt"},
+                             {"goal": "write notes b", "check": "test -f notes-b.txt"}]),
+                  green_run("r4", {"notes-a.txt": "a\n"}), green_run("r5", {"notes-b.txt": "b\n"})]
+        res = self.run_job(script, repo)
+        self.assertEqual([c.n for c in res.chunks], ["1", "gap.1", "gap.2"])
+        self.assertEqual([c.status for c in res.chunks], ["green", "green", "green"])
+        self.assertEqual((res.outcome, res.exit_code), ("red", 1))
+        self.assertIn("final check", res.note)
+        self.assertEqual(self.state["status"], "red")
+
 
 if __name__ == "__main__":
     unittest.main()
