@@ -242,11 +242,35 @@ class JobTests(JobCase):
     def test_dirty_worktree_at_finish_is_red(self):
         repo = calc_repo()
         check = FINAL + " && touch stray.txt"
+        real = job.workspace.Workspace.commit
+
+        def commit(ws, *a, **kw):  # real dirt left behind after the chunk commit
+            sha = real(ws, *a, **kw)
+            (ws.path / "leftover.txt").write_text("l\n")
+            return sha
+
+        with mock.patch.object(job.workspace.Workspace, "commit", autospec=True,
+                               side_effect=commit):
+            res = self.run_job([decompose([{"goal": "fix calc", "check": check}]),
+                                green_run("r1", {"calc.py": FIXED})], repo, check=check)
+        self.assertEqual((res.outcome, res.exit_code), ("red", 1))
+        self.assertIn("leftover.txt", res.note)
+        self.assertNotIn("stray.txt", res.note)  # the final check's own file is tolerated
+        self.assertNotIn("calc.py", res.note)
+
+    def test_final_check_artifact_does_not_block_green(self):
+        repo = calc_repo()
+        check = FINAL + " && date > stray.txt"
         res = self.run_job([decompose([{"goal": "fix calc", "check": check}]),
                             green_run("r1", {"calc.py": FIXED})], repo, check=check)
-        self.assertEqual((res.outcome, res.exit_code), ("red", 1))
-        self.assertIn("stray.txt", res.note)
-        self.assertNotIn("calc.py", res.note)
+        self.assertEqual((res.outcome, res.exit_code), ("green", 0), res.note)
+        wt = Path(res.worktree)
+        self.assertTrue((wt / "stray.txt").exists())
+        committed = git(wt, "log", "--name-only", "--format=", f"{self.state['workspace']['base']}..HEAD")
+        self.assertIn("calc.py", committed)
+        self.assertNotIn("stray.txt", committed)
+        self.assertIn("stray.txt", self.state["check_artifacts"])
+        self.assertNotIn("stray.txt", (self.jdir / "diff").read_text())
 
     def test_unrestored_files_end_the_job_red(self):
         repo = calc_repo()
@@ -772,6 +796,32 @@ class ResumeTests(JobCase):
         self.assertEqual(self.state["status"], "red")
         self.assertEqual(self.rows("claude_fix"), [])
         self.assertEqual(len(self.calls), 5)
+
+    def test_artifact_after_red_does_not_block_resume(self):
+        repo = calc_repo()
+        check = FINAL + "; rc=$?; date > stray.txt; exit $rc"
+        res = self.run_job(FINAL_RED, repo, check=check)
+        self.assertEqual((res.outcome, res.exit_code), ("red", 1))
+        wt = Path(res.worktree)
+        self.assertTrue((wt / "stray.txt").exists())
+        (wt / "calc.py").write_text(FIXED)
+        git(wt, "add", "calc.py")
+        git(wt, "commit", "-q", "-m", "claude fix")
+        res = self.resume(res.job_id)
+        self.assertEqual((res.outcome, res.exit_code), ("green", 0), res.note)
+        committed = git(wt, "log", "--name-only", "--format=", f"{self.state['workspace']['base']}..HEAD")
+        self.assertNotIn("stray.txt", committed)
+
+    def test_resume_refuses_tracked_change_beside_artifact(self):
+        repo = calc_repo()
+        check = FINAL + "; rc=$?; date > stray.txt; exit $rc"
+        res = self.run_job(FINAL_RED, repo, check=check)
+        wt = Path(res.worktree)
+        (wt / "calc.py").write_text(FIXED)  # never committed
+        res = self.resume(res.job_id)
+        self.assertEqual(res.exit_code, 4)
+        self.assertIn("calc.py", res.note)
+        self.assertTrue((wt / "stray.txt").exists())  # a refusal changes nothing
 
     def test_resume_refuses_dirty_worktree_after_interrupt(self):
         repo = calc_repo()

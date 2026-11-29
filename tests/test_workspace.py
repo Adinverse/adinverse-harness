@@ -250,6 +250,15 @@ class WorkspaceTests(unittest.TestCase):
         (ws.path / "untracked.txt").write_text("not yet committed\n")
         self.assertIn("not yet committed", ws.diff())
 
+    def test_rm_after_diff_leaves_clean_tree(self):
+        repo = make_repo({"a.txt": "a\n"})
+        ws = workspace.create(repo, "job8b")
+        (ws.path / "untracked.txt").write_text("new\n")
+        self.assertIn("new", ws.diff())
+        self.assertEqual(ws.dirty(), ["untracked.txt"])
+        (ws.path / "untracked.txt").unlink()
+        self.assertEqual(ws.dirty(), [])
+
     def test_remove_keeps_unmerged_branch(self):
         repo = make_repo({"a.txt": "a\n"})
         ws = workspace.create(repo, "job9")

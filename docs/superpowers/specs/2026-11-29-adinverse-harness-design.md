@@ -199,7 +199,9 @@ can reuse `adin`'s `claude_tokens.py` later; not required for v1.
   the gave-up chunk's check, record those commits' diff as its fix, and continue with the next chunk (or, for a
   job that was not given up on, continue where it stopped). One command; no separate `record-fix`.
 - The branch is what the job hands back, so uncommitted work never counts: `resume` refuses a worktree with
-  uncommitted changes (exit 4, naming the files), and a green finish on a dirty worktree is red instead.
+  uncommitted changes (exit 4, naming the files), and a green finish on a worktree that was dirty before the final
+  check is red instead. Untracked files the final check itself creates (`.coverage`, `junit.xml`, build output) are
+  tolerated: recorded as `check_artifacts`, never committed, and deleted by `resume` instead of refusing.
 - The chunk plan goes to `adin run` through a new `--plan-file` input (the execute stage reads it as the plan, the way
   `--plan` hands its own plan over), so the plan never eats the job brief's 3k-token budget. That is the second
   small `adin` addition, next to `adin plan`.

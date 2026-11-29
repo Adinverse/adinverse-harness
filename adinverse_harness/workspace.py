@@ -73,13 +73,20 @@ class Workspace:
     def cwd(self) -> Path:
         return self.path / self.subdir if self.subdir else self.path
 
-    def commit(self, message: str) -> str | None:
-        return _commit_all(self.path, message, self.excluded)
+    def commit(self, message: str, also_excluded: list[str] | tuple[str, ...] = ()) -> str | None:
+        return _commit_all(self.path, message, [*self.excluded, *also_excluded])
 
-    def diff(self) -> str:
-        spec = _pathspec(self.excluded)
-        _git(["add", "-A", "-N", *spec], self.path)
-        return _git(["diff", "--no-ext-diff", "--no-color", self.base, *spec], self.path)
+    def diff(self, also_excluded: list[str] | tuple[str, ...] = ()) -> str:
+        """base vs the worktree, untracked files included; the index is left as it was."""
+        spec = _pathspec([*self.excluded, *also_excluded])
+        new = [rel for xy, rel in _status_entries(self.path, spec) if xy == "??"]
+        # intent-to-add makes `git diff` show untracked files; undone below so a later
+        # `rm` of such a file leaves a clean tree rather than a ` D` entry
+        _git_paths(["add", "-N"], new, self.path)
+        try:
+            return _git(["diff", "--no-ext-diff", "--no-color", self.base, *spec], self.path)
+        finally:
+            _git_paths(["reset", "-q"], new, self.path)
 
     def diff_range(self, rev: str) -> str:
         """Committed changes rev..HEAD (provisioned paths left out)."""
@@ -96,14 +103,28 @@ class Workspace:
         """Uncommitted changes in the worktree (provisioned paths left out)."""
         return _dirty_entries(self.path, _pathspec(self.excluded))
 
+    def untracked(self) -> list[str]:
+        """Untracked, non-ignored files in the worktree (provisioned paths left out)."""
+        return [rel for xy, rel in _status_entries(self.path, _pathspec(self.excluded))
+                if xy == "??"]
 
-def _dirty_entries(source: Path, spec: list[str] | None = None) -> list[str]:
-    """Paths (relative to toplevel) that differ from HEAD, incl. untracked non-ignored."""
+
+def _git_paths(args: list[str], rels: list[str], cwd: Path) -> None:
+    """`git <args>` on exactly these literal paths (none: nothing runs)."""
+    if not rels:
+        return
+    subprocess.run(["git", "--literal-pathspecs", *args, "--pathspec-from-file=-",
+                    "--pathspec-file-nul"], cwd=cwd, check=True, capture_output=True,
+                   input="\0".join(rels) + "\0", text=True)
+
+
+def _status_entries(source: Path, spec: list[str] | None = None) -> list[tuple[str, str]]:
+    """(XY, path relative to toplevel) for every path that differs from HEAD, incl. untracked."""
     # --no-optional-locks: status must not refresh (write) the submitter's .git/index
     raw = _git(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
                 *(spec or [])], source)
     fields = raw.split("\0")
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
     i = 0
     while i < len(fields):
         entry = fields[i]
@@ -111,11 +132,27 @@ def _dirty_entries(source: Path, spec: list[str] | None = None) -> list[str]:
         if len(entry) < 4:
             continue
         xy, rel = entry[:2], entry[3:]
-        out.append(rel)
+        out.append((xy, rel))
         if "R" in xy or "C" in xy:  # next field is the original path
-            out.append(fields[i])
+            out.append((xy, fields[i]))
             i += 1
     return out
+
+
+def _dirty_entries(source: Path, spec: list[str] | None = None) -> list[str]:
+    """Paths (relative to toplevel) that differ from HEAD, incl. untracked non-ignored."""
+    return [rel for _, rel in _status_entries(source, spec)]
+
+
+def remove_untracked(ws: Workspace, rels: list[str]) -> list[str]:
+    """Delete these untracked files from the worktree; returns the ones removed."""
+    gone = []
+    for rel in rels:
+        dst = ws.path / rel
+        if _dst_ok(dst, ws.path) and (dst.is_file() or dst.is_symlink()):
+            dst.unlink()
+            gone.append(rel)
+    return gone
 
 
 def _within(p: Path, root: Path) -> bool:

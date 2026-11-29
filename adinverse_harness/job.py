@@ -147,6 +147,8 @@ class _Job:
         self.pid = os.getpid()  # the process running the job (saved; resume checks it)
         self.saved_pid: int | None = None  # pid found in state.json by load()
         self.baseline = ""
+        # untracked files the job's own final check created: tolerated, never committed
+        self.check_artifacts: list[str] = []
         self.plan_paths: dict[str, str] = {}
         self.brief_file: Path | None = None
         if cfg.brief.strip():
@@ -167,6 +169,7 @@ class _Job:
             "last_commit": self.last_commit, "baseline": self.baseline,
             "question": self.question, "plan_paths": self.plan_paths,
             "pending_answer": self.pending_answer, "pid": self.pid,
+            "check_artifacts": self.check_artifacts,
         })
 
     @classmethod
@@ -190,6 +193,7 @@ class _Job:
         job.plan_paths = dict(st.get("plan_paths") or {})
         job.pending_answer = st.get("pending_answer")
         job.saved_pid = st.get("pid")
+        job.check_artifacts = list(st.get("check_artifacts") or [])
         return job
 
     def chunk_row(self, chunk: Chunk) -> None:
@@ -217,7 +221,7 @@ class _Job:
 
     def finish(self, outcome: str, note: str = "") -> JobResult:
         self.status = outcome
-        (self.dir / "diff").write_text(self.ws.diff())
+        (self.dir / "diff").write_text(self.ws.diff(self.check_artifacts))
         res = self.result(outcome, note)
         self.save_state()
         record.save_final(self.job_id, res)
@@ -398,7 +402,7 @@ def _split(job: _Job, chunk: Chunk, brief_file: Path) -> tuple[list[Chunk], str 
 def _settle(job: _Job, chunk: Chunk, res: adin.AdinResult) -> str | None:
     """Outcome of a run that ends the chunk (green | ask | infra), or None when it was red."""
     if res.ok:
-        sha = job.ws.commit(f"harness {chunk.n}: {chunk.goal[:60]}")
+        sha = job.ws.commit(f"harness {chunk.n}: {chunk.goal[:60]}", job.check_artifacts)
         job.last_commit = job.ws.head()
         chunk.attempts[-1]["commit"] = sha
         chunk.status = "green"
@@ -589,17 +593,36 @@ def _has_gap(job: _Job) -> bool:
     return any(c.n == "gap" or c.n.startswith("gap.") for c in job.chunks + job.parents)
 
 
-def _finish_checked(job: _Job, rc: int | None) -> JobResult:
-    """Finish on a final check the harness just ran (rc)."""
+def _final_check(job: _Job) -> tuple[int | None, list[str]]:
+    """Run the final check → (rc, the worktree's dirt just before it).
+
+    Untracked files the check itself creates (.coverage, junit.xml, build output) are
+    recorded in job.check_artifacts: never committed, not counted as dirt or diff.
+    """
+    before = [p for p in job.ws.dirty() if p not in job.check_artifacts]
+    rc, _ = run_check(job.cfg.check, job.ws.cwd)
+    created = [p for p in job.ws.untracked() if p not in before]
+    job.check_artifacts = sorted(set(job.check_artifacts) | set(created))
+    job.save_state()
+    return rc, before
+
+
+def _branch_empty(job: _Job) -> bool:
+    """The committed branch diff (base..HEAD) is empty."""
+    return not job.ws.diff_range(job.ws.base).strip()
+
+
+def _finish_checked(job: _Job, rc: int | None, dirty: list[str]) -> JobResult:
+    """Finish on a final check the harness just ran (rc); `dirty` is the worktree's dirt
+    just before it (from _final_check), so files the check itself wrote do not count."""
     if rc != 0:
         return job.finish("red", f"final check `{job.cfg.check}` still red after the gap "
                                  f"chunk (exit {rc})")
-    if not job.ws.diff().strip():
-        return job.finish("red", "no change: every chunk was green but the branch diff is empty")
-    dirty = job.ws.dirty()
     if dirty:
         return job.finish("red", f"uncommitted changes in {job.ws.path} are not on the branch: "
                                  f"{_files(dirty)}")
+    if _branch_empty(job):
+        return job.finish("red", "no change: every chunk was green but the branch diff is empty")
     # the only green exit: a harness-run final check just passed, and the diff is non-empty
     return job.finish("green")
 
@@ -609,7 +632,7 @@ def _complete(job: _Job, answer: str | None = None) -> JobResult:
     outcome = _run_from_index(job, answer)
     if outcome != "green":
         return job.finish(outcome, _stop_note(job, outcome))
-    rc, _ = run_check(job.cfg.check, job.ws.cwd)
+    rc, dirty = _final_check(job)
     if rc != 0 and not _has_gap(job):
         gap = Chunk(n="gap", goal="Make the check pass: " + job.cfg.task, check=job.cfg.check,
                     needs_thinking=True, keep_green=False)
@@ -619,8 +642,8 @@ def _complete(job: _Job, answer: str | None = None) -> JobResult:
             return job.finish(outcome, _stop_note(job, outcome))
         # a split gap's children carry the model's own checks, so green children prove
         # nothing: re-run the final check
-        rc, _ = run_check(job.cfg.check, job.ws.cwd)
-    return _finish_checked(job, rc)
+        rc, dirty = _final_check(job)
+    return _finish_checked(job, rc, dirty)
 
 
 def _body(job: _Job, answer: str | None = None) -> JobResult:
@@ -630,7 +653,11 @@ def _body(job: _Job, answer: str | None = None) -> JobResult:
             workspace.provision(job.ws)
         except workspace.EnvBroken as e:
             return job.finish("env_broken", str(e))
+        before = job.ws.dirty()
         rc, out = run_check(job.cfg.check, job.ws.cwd)
+        # the baseline is the final check too: what it writes is never committed either
+        job.check_artifacts = sorted(set(job.check_artifacts)
+                                     | {p for p in job.ws.untracked() if p not in before})
         if env_broken(rc, out, job.cfg.check):
             return job.finish("env_broken", f"baseline check `{job.cfg.check}` could not run "
                                             f"(exit {rc}): {out.strip()[-500:]}")
@@ -685,13 +712,17 @@ def _hand_fix(job: _Job, chunk: Chunk | None) -> JobResult:
         return job.refuse(f"commit your fix in {job.ws.path} first")
     check = chunk.check if chunk else job.cfg.check
     try:
-        rc, _ = run_check(check, job.ws.cwd)
+        if chunk is None:
+            rc, dirty = _final_check(job)
+        else:
+            rc, _ = run_check(check, job.ws.cwd)
+            dirty = []
     except KeyboardInterrupt:  # nothing accepted yet: the job stays as it was
         return job.result("interrupted", "interrupted before your fix was checked; job unchanged")
     if rc != 0:
         return job.result("red", f"check `{check}` still red after your commits (exit {rc}); "
                                  "nothing recorded")
-    if chunk is None and not job.ws.diff().strip():
+    if chunk is None and _branch_empty(job):
         return job.result("red", "no change: the branch diff is empty; nothing recorded")
 
     def accept() -> JobResult:
@@ -702,7 +733,7 @@ def _hand_fix(job: _Job, chunk: Chunk | None) -> JobResult:
         })
         job.last_commit = job.ws.head()
         if chunk is None:
-            return _finish_checked(job, rc)
+            return _finish_checked(job, rc, dirty)
         chunk.status = "fixed_by_hand"
         job.index += 1
         job.status = "running"
@@ -720,10 +751,10 @@ def _final_by_hand(job: _Job, chunk: Chunk | None) -> JobResult | None:
     if not job.ws.commits_since(since):
         return None
     try:
-        rc, _ = run_check(job.cfg.check, job.ws.cwd)
+        rc, dirty = _final_check(job)
     except KeyboardInterrupt:
         return job.result("interrupted", "interrupted before your fix was checked; job unchanged")
-    if rc != 0 or not job.ws.diff().strip():
+    if rc != 0 or _branch_empty(job):
         return None
     gave_up = chunk if chunk is not None and chunk.status == "gave_up" else None
 
@@ -741,7 +772,7 @@ def _final_by_hand(job: _Job, chunk: Chunk | None) -> JobResult | None:
         job.question, job.pending_answer = None, None
         job.status = "running"
         job.save_state()
-        return _finish_checked(job, rc)
+        return _finish_checked(job, rc, dirty)
 
     return _guarded(job, accept)
 
@@ -776,9 +807,14 @@ def resume_job(job_id: str, answer: str | None = None, *, sleep=time.sleep,
         return job.refuse(f"job is still running (pid {job.saved_pid})")
     elif job.status not in ("red", "interrupted", "server_down", "busy", "running"):
         return job.refuse(f"nothing to resume (job is {job.status})")
+    # the branch is what the job hands back: work that is not committed would be lost. Files
+    # the job's own final check created are the exception: removed here, the check rewrites them.
     dirty = job.ws.dirty()
-    if dirty:  # the branch is what the job hands back: work that is not committed would be lost
-        return job.refuse(f"commit or discard your changes in {job.ws.path} first: {_files(dirty)}")
+    untracked = set(job.ws.untracked())
+    real = [p for p in dirty if not (p in job.check_artifacts and p in untracked)]
+    if real:
+        return job.refuse(f"commit or discard your changes in {job.ws.path} first: {_files(real)}")
+    workspace.remove_untracked(job.ws, dirty)
     final_red = chunk is None and job.chunks and job.status == "red"
     done = None if final_red else _final_by_hand(job, chunk)  # final_red: _hand_fix(None) does it
     if done is not None:
