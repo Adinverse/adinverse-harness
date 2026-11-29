@@ -110,6 +110,18 @@ class _Stop(Exception):
         self.outcome, self.note = outcome, note
 
 
+def _adin_stop(job: "_Job", res: adin.AdinResult, unrestored=None) -> None:
+    """adin exit 130 (interrupted) and 4 (bad args / environment) stop the job; neither is a red try."""
+    if res.exit_code == 130:
+        note = f"adin was interrupted; worktree left at {job.ws.path}"
+        if unrestored:
+            note += f"; adin left files not restored: {_files(unrestored)}"
+        raise _Stop("interrupted", note)
+    if res.exit_code == 4:
+        msg = res.data.get("message") or res.data.get("note") or res.stderr_tail
+        raise _Stop("env_broken", f"adin exited 4: {msg}")
+
+
 def _files(paths_: list[str], n: int = 10) -> str:
     more = f" (+{len(paths_) - n} more)" if len(paths_) > n else ""
     return ", ".join(paths_[:n]) + more
@@ -258,6 +270,9 @@ def _decompose(job: _Job) -> str | None:
         res = _call(job, adin.plan, cfg.task, job.ws.cwd, check=cfg.check, brief_file=brief_file,
                     decompose=True, max_chunks=cfg.max_chunks, label=f"{job.job_id}/decompose")
         log.append({"attempt": attempt, "exit_code": res.exit_code, "data": res.data})
+        if res.exit_code in (4, 130):
+            record.save_decompose(job.job_id, log, [])
+            _adin_stop(job, res)
         if res.exit_code in INFRA:
             record.save_decompose(job.job_id, log, [])
             return INFRA[res.exit_code]
@@ -306,13 +321,17 @@ def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
     }
     if answer is not None:
         entry.update(resumed=True, answer=answer)
-        job.pending_answer = None
+        if res.exit_code != 130:  # an interrupted answered run is retried with the same answer
+            job.pending_answer = None
     unrestored = res.data.get("unrestored")
     if isinstance(unrestored, list) and unrestored:
         entry["unrestored"] = [str(u) for u in unrestored]
     chunk.attempts.append(entry)
     if res.data.get("run_id"):
         job.last_run_id = res.data["run_id"]
+    if res.exit_code in (4, 130):
+        job.save_state()
+        _adin_stop(job, res, entry.get("unrestored"))
     if entry.get("unrestored"):
         job.save_state()
         raise _Stop("red", f"adin could not restore {_files(entry['unrestored'])} in "
@@ -325,6 +344,7 @@ def _think(job: _Job, chunk: Chunk, brief_file: Path | None = None, stage: str =
     """`adin plan` for the chunk → (plan file or None, infra outcome or None)."""
     res = _call(job, adin.plan, chunk.goal, job.ws.cwd, chunk=chunk, check=chunk.check,
                 brief_file=brief_file or job.brief_file, label=f"{job.job_id}/{chunk.n}/{stage}")
+    _adin_stop(job, res)
     if res.exit_code in INFRA:
         return None, INFRA[res.exit_code]
     text = res.data.get("plan")
@@ -359,6 +379,7 @@ def _split(job: _Job, chunk: Chunk, brief_file: Path) -> tuple[list[Chunk], str 
     res = _call(job, adin.plan, chunk.goal, job.ws.cwd, chunk=chunk, check=chunk.check,
                 brief_file=brief_file, decompose=True, max_chunks=SPLIT_MAX_CHUNKS,
                 label=f"{job.job_id}/{chunk.n}/split")
+    _adin_stop(job, res)
     if res.exit_code in INFRA:
         return [], INFRA[res.exit_code]
     raw = res.data.get("chunks")
@@ -403,13 +424,14 @@ def _is_child(chunk: Chunk) -> bool:
 def _used_rungs(chunk: Chunk) -> set[str]:
     """Ladder rungs this chunk already spent ("execute", "replan", "split").
 
-    A run that asked (exit 3) has not spent its rung until the answered run comes back.
+    A run that asked (exit 3) has not spent its rung until the answered run comes back; nor has
+    one that was interrupted (130) or could not start (4).
     """
     used = set()
     for a in chunk.attempts:
         if a.get("kind") == "rung":
             used.add(a["rung"])
-        elif a.get("kind") in RUN_KINDS and a.get("exit_code") != 3:
+        elif a.get("kind") in RUN_KINDS and a.get("exit_code") not in (3, 4, 130):
             used.add(a["kind"])
     return used
 

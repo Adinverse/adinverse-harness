@@ -810,6 +810,56 @@ class ResumeTests(JobCase):
         self.assertEqual(res.outcome, "interrupted")
         self.assertIn("not restored: calc.py", res.note)
 
+    def test_adin_exit_130_is_interrupted_and_spends_no_rung(self):
+        repo = calc_repo()
+        script = [decompose(ONE_CHUNK),
+                  {"cmd": "run", "exit": 130, "json": {"run_id": "r1", "outcome": "interrupted",
+                                                        "unrestored": []}},
+                  green_run("r2", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        self.assertEqual((res.outcome, res.exit_code), ("interrupted", 130))
+        self.assertEqual(self.state["status"], "interrupted")
+        self.assertEqual(self.state["chunks"][0]["status"], "pending")
+        res = self.resume(res.job_id)
+        self.assertEqual((res.outcome, res.exit_code), ("green", 0), res.note)
+        self.assertEqual(self.calls_after(2), ["run"])  # execute again, not a replan
+        self.assertEqual(kinds(res.chunks[0]), ["execute", "execute"])
+
+    def test_adin_exit_130_on_answered_run_keeps_the_answer(self):
+        repo = calc_repo()
+        script = [decompose(ONE_CHUNK),
+                  {"cmd": "run", "exit": 3, "json": {"run_id": "r9", "outcome": "ask",
+                                                      "question": "which sign?"}},
+                  {"cmd": "run", "exit": 130, "json": {"run_id": "r9", "outcome": "interrupted"}},
+                  green_run("r9", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        res = self.resume(res.job_id, "use plus")
+        self.assertEqual((res.outcome, res.exit_code), ("interrupted", 130))
+        self.assertEqual(self.state["pending_answer"], {"run_id": "r9", "answer": "use plus"})
+        res = self.resume(res.job_id)
+        self.assertEqual(res.outcome, "green", res.note)
+        for i in (2, 3):
+            self.assertEqual(self.calls[i][:5], ["run", "--resume", "r9", "--answer", "use plus"])
+
+    def test_adin_exit_4_is_env_broken(self):
+        repo = calc_repo()
+        script = [decompose(TWO_CHUNKS),
+                  {"cmd": "run", "exit": 4, "json": {"outcome": "error",
+                                                      "message": "adin run: no such repo"}}]
+        res = self.run_job(script, repo)
+        self.assertEqual((res.outcome, res.exit_code), ("env_broken", 4))
+        self.assertIn("adin run: no such repo", res.note)
+        self.assertEqual(len(self.calls), 2)  # no replan
+        self.assertEqual(self.state["chunks"][0]["status"], "pending")
+
+    def test_adin_plan_exit_4_is_env_broken(self):
+        repo = calc_repo()
+        script = [{"cmd": "plan", "exit": 4, "json": {"outcome": "error", "message": "bad flag"}}]
+        res = self.run_job(script, repo)
+        self.assertEqual((res.outcome, res.exit_code), ("env_broken", 4))
+        self.assertIn("bad flag", res.note)
+        self.assertEqual(len(self.calls), 1)
+
     def test_resume_interrupted_restarts_chunk(self):
         repo = calc_repo()
         with mock.patch.object(job.adin, "run", side_effect=KeyboardInterrupt):
