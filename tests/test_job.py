@@ -1,0 +1,248 @@
+import json
+import os
+import subprocess
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from adinverse_harness import job, paths, report
+from adinverse_harness.job import JobConfig
+from tests.helpers import fake_adin, make_repo
+
+CHECK_PY = '''import calc
+cases = [("add", calc.total, (2, 3), 5), ("mul", calc.mul, (2, 3), 6)]
+fails = 0
+for name, fn, args, want in cases:
+    if fn(*args) != want:
+        print(f"FAIL: {name}")
+        fails += 1
+print(f"{len(cases) - fails} passed")
+raise SystemExit(1 if fails else 0)
+'''
+BROKEN = "def total(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a + b\n"
+HALF = "def total(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a + b\n"
+FIXED = "def total(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
+FINAL = "python3 check.py"
+ADD_CHECK = 'python3 -c "import calc, sys; sys.exit(calc.total(2, 3) != 5)"'
+MUL_CHECK = 'python3 -c "import calc, sys; sys.exit(calc.mul(2, 3) != 6)"'
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True,
+                          capture_output=True, text=True).stdout
+
+
+def status(cwd: Path) -> str:
+    return git(cwd, "status", "--porcelain", "--untracked-files=all")
+
+
+def decompose(chunk_list: list, exit_code: int = 0) -> dict:
+    return {"cmd": "plan", "exit": exit_code,
+            "json": {"run_id": "p0", "outcome": "planned", "chunks": chunk_list}}
+
+
+def green_run(run_id: str, write: dict | None = None) -> dict:
+    entry = {"cmd": "run", "exit": 0, "json": {"run_id": run_id, "outcome": "green"}}
+    if write:
+        entry["write"] = write
+    return entry
+
+
+TWO_CHUNKS = [
+    {"goal": "fix total", "check": ADD_CHECK, "files": ["calc.py"]},
+    {"goal": "fix mul", "check": MUL_CHECK, "files": ["calc.py"], "depends_on": [1]},
+]
+TWO_CHUNK_SCRIPT = [
+    decompose(TWO_CHUNKS),
+    green_run("r1", {"calc.py": HALF}),
+    green_run("r2", {"calc.py": FIXED}),
+]
+
+
+def calc_repo(calc: str = BROKEN) -> Path:
+    return make_repo({"calc.py": calc, "check.py": CHECK_PY, ".gitignore": "__pycache__/\n"})
+
+
+class JobTests(unittest.TestCase):
+    def setUp(self):
+        # same-second, same-size rewrites of calc.py would otherwise hit a stale .pyc
+        patch = mock.patch.dict(os.environ, {"PYTHONDONTWRITEBYTECODE": "1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_job(self, script, repo, check=FINAL, **kw):
+        fake = fake_adin(script)
+        calls = fake.__enter__()  # kept open for the test: the job home lives in its temp dir
+        self.addCleanup(fake.__exit__, None, None, None)
+        res = job.run_job(JobConfig(task="fix calc", check=check, cwd=repo, **kw))
+        self.calls = calls()
+        self.jdir = paths.job_dir(res.job_id)
+        self.dataset = paths.home() / "dataset.jsonl"
+        self.dataset_rows = ([json.loads(l) for l in self.dataset.read_text().splitlines()]
+                             if self.dataset.exists() else [])
+        self.files = {p.relative_to(self.jdir).as_posix()
+                      for p in self.jdir.rglob("*") if "worktree" not in p.parts}
+        self.state = json.loads((self.jdir / "state.json").read_text())
+        return res
+
+    def test_two_chunks_green(self):
+        repo = calc_repo()
+        before = status(repo)
+        head = git(repo, "rev-parse", "HEAD")
+        res = self.run_job(TWO_CHUNK_SCRIPT, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual([c.status for c in res.chunks], ["green", "green"])
+        wt = Path(res.worktree)
+        base = git(wt, "merge-base", "HEAD", "main").strip()
+        self.assertEqual(len(git(wt, "rev-list", f"{base}..HEAD").split()), 2)
+        self.assertEqual(status(repo), before)
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+        for f in ("task.json", "decompose.json", "chunks/1/attempts/1.json",
+                  "chunks/2/attempts/1.json", "final.json", "diff", "state.json"):
+            self.assertIn(f, self.files)
+        self.assertEqual(len(self.dataset_rows), 3)
+        self.assertEqual([r["kind"] for r in self.dataset_rows], ["chunk", "chunk", "job"])
+        self.assertEqual(self.dataset_rows[-1]["green_chunks"], 2)
+        self.assertEqual(self.dataset_rows[0]["run_ids"], ["r1"])
+        self.assertIn("a * b", Path(res.diff_path).read_text())
+        self.assertEqual(self.state["status"], "green")
+        # each chunk run happened in the worktree with the job label
+        run_calls = [c for c in self.calls if c[0] == "run"]
+        self.assertEqual(run_calls[0][run_calls[0].index("--label") + 1], f"{res.job_id}/1")
+        self.assertEqual(run_calls[0][run_calls[0].index("--check") + 1], ADD_CHECK)
+
+    def test_needs_thinking_calls_plan_then_run_with_plan_file(self):
+        repo = calc_repo()
+        script = [
+            decompose([{"goal": "fix calc", "check": FINAL, "needs_thinking": True}]),
+            {"cmd": "plan", "exit": 0, "json": {"run_id": "p1", "outcome": "planned",
+                                                 "plan": "1. change the operators"}},
+            green_run("r1", {"calc.py": FIXED}),
+        ]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual([c[0] for c in self.calls], ["plan", "plan", "run"])
+        self.assertIn("--decompose", self.calls[0])
+        self.assertNotIn("--decompose", self.calls[1])
+        run = self.calls[2]
+        plan_file = run[run.index("--plan-file") + 1]
+        self.assertTrue(plan_file.endswith("chunks/1/plan.md"), plan_file)
+        self.assertEqual(Path(plan_file).read_text().strip(), "1. change the operators")
+
+    def test_bad_decomposition_falls_back_to_whole_task(self):
+        repo = calc_repo()
+        script = [
+            decompose([]),
+            decompose([]),
+            {"cmd": "plan", "exit": 0, "json": {"run_id": "p1", "outcome": "planned", "plan": "do it"}},
+            green_run("r1", {"calc.py": FIXED}),
+        ]
+        res = self.run_job(script, repo, brief="use plain python")
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual([c[0] for c in self.calls], ["plan", "plan", "plan", "run"])
+        self.assertIn("--decompose", self.calls[1])
+        self.assertNotIn("--decompose", self.calls[2])
+        retry_brief = self.calls[1][self.calls[1].index("--brief") + 1]
+        self.assertTrue(retry_brief.endswith("brief-retry.md"), retry_brief)
+        text = (self.jdir / "brief-retry.md").read_text()
+        self.assertIn("use plain python", text)
+        self.assertIn("Your previous decomposition was unusable", text)
+        self.assertEqual(len(res.chunks), 1)
+        self.assertEqual(res.chunks[0].goal, "fix calc")
+
+    def test_env_broken_baseline(self):
+        repo = calc_repo()
+        res = self.run_job([], repo, check="definitely-not-a-command")
+        self.assertEqual(res.outcome, "env_broken")
+        self.assertEqual(res.exit_code, 4)
+        self.assertEqual(self.calls, [])
+
+    def test_baseline_green_chunk_check_replaced(self):
+        repo = calc_repo()
+        script = [decompose([{"goal": "fix calc", "check": "true"}]),
+                  green_run("r1", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertTrue(res.chunks[0].check_replaced)
+        self.assertTrue(self.state["chunks"][0]["check_replaced"])
+        run = self.calls[1]
+        self.assertEqual(run[run.index("--check") + 1], FINAL)
+
+    def test_all_green_but_empty_diff_is_red(self):
+        repo = calc_repo(FIXED)
+        script = [decompose([{"goal": "fix calc", "check": FINAL, "keep_green": True}]),
+                  green_run("r1")]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "red")
+        self.assertEqual(res.exit_code, 1)
+        self.assertIn("no change", res.note)
+
+    def test_red_chunk_gives_up_and_lists_remaining(self):
+        repo = calc_repo()
+        script = [decompose(TWO_CHUNKS),
+                  {"cmd": "run", "exit": 1, "json": {"run_id": "r1", "outcome": "red"}}]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "red")
+        self.assertEqual(res.exit_code, 1)
+        self.assertEqual([c.status for c in res.chunks], ["gave_up", "pending"])
+        data = json.loads(report.render_json(res))
+        self.assertEqual([r["n"] for r in data["remaining"]], ["1", "2"])
+        self.assertIn("remaining:", report.render_text(res))
+
+    def test_ask_stops_with_question(self):
+        repo = calc_repo()
+        script = [decompose(TWO_CHUNKS),
+                  {"cmd": "run", "exit": 3, "json": {"run_id": "r9", "outcome": "ask",
+                                                      "question": "which sign?"}}]
+        res = self.run_job(script, repo)
+        self.assertEqual((res.outcome, res.exit_code), ("ask", 3))
+        self.assertEqual(res.question, "which sign?")
+        self.assertEqual(self.state["last_run_id"], "r9")
+        self.assertEqual(self.state["status"], "ask")
+
+    def test_server_down_and_busy(self):
+        for code, outcome in ((2, "server_down"), (5, "busy")):
+            repo = calc_repo()
+            script = [decompose(TWO_CHUNKS),
+                      {"cmd": "run", "exit": code, "json": {"outcome": outcome}}]
+            res = self.run_job(script, repo)
+            self.assertEqual((res.outcome, res.exit_code), (outcome, code))
+
+    def test_red_final_check_adds_gap_chunk(self):
+        repo = calc_repo()
+        script = [
+            decompose([{"goal": "fix total", "check": ADD_CHECK}]),
+            green_run("r1", {"calc.py": HALF}),
+            {"cmd": "plan", "exit": 0, "json": {"run_id": "p2", "outcome": "planned", "plan": "fix mul"}},
+            green_run("r2", {"calc.py": FIXED}),
+        ]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual([c.n for c in res.chunks], ["1", "gap"])
+        self.assertTrue(res.chunks[1].goal.startswith("Make the check pass: "))
+        gap_run = self.calls[3]
+        self.assertEqual(gap_run[gap_run.index("--check") + 1], FINAL)
+
+    def test_report_text_and_json(self):
+        repo = calc_repo()
+        res = self.run_job(TWO_CHUNK_SCRIPT, repo)
+        text = report.render_text(res)
+        lines = text.splitlines()
+        self.assertLessEqual(len(lines), 40)
+        self.assertIn("GREEN", lines[0])
+        self.assertIn(res.job_id, lines[0])
+        self.assertIn("branch: harness/", text)
+        self.assertIn("worktree:", text)
+        self.assertIn("diff:", text)
+        data = json.loads(report.render_json(res))
+        for key in ("job_id", "outcome", "exit_code", "branch", "worktree", "diff_path", "chunks",
+                    "remaining", "question", "note", "seconds"):
+            self.assertIn(key, data)
+        self.assertEqual(data["chunks"][0], {"n": "1", "goal": "fix total", "outcome": "green",
+                                             "attempts": 1})
+        self.assertEqual(data["remaining"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
