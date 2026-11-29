@@ -90,6 +90,14 @@ def env_broken(rc: int | None, output: str, cmd: str) -> bool:
     return any("not found" in line and word in line for line in output.splitlines())
 
 
+def workspace_from_state(job_id: str, st: dict) -> workspace.Workspace:
+    w = st["workspace"]
+    return workspace.Workspace(
+        source=Path(w["source"]), path=Path(w["path"]), branch=w["branch"], base=w["base"],
+        subdir=w["subdir"],
+        excluded=workspace.read_excluded(job_id) or list(w.get("excluded", [])))
+
+
 class _TimedOut(Exception):
     """The job's timeout_s deadline passed before an adin call."""
 
@@ -144,11 +152,7 @@ class _Job:
         except FileNotFoundError:
             raise NoSuchJob(f"no job {job_id}") from None
         cfg = JobConfig(**{**st["cfg"], "cwd": Path(st["cfg"]["cwd"])})
-        w = st["workspace"]
-        ws = workspace.Workspace(
-            source=Path(w["source"]), path=Path(w["path"]), branch=w["branch"], base=w["base"],
-            subdir=w["subdir"],
-            excluded=workspace.read_excluded(job_id) or list(w.get("excluded", [])))
+        ws = workspace_from_state(job_id, st)
         job = cls(cfg, job_id, ws, clock, sleep)
         job.chunks = [Chunk.from_dict(d) for d in st["chunks"]]
         job.parents = [Chunk.from_dict(d) for d in st.get("parents", [])]
@@ -195,7 +199,7 @@ class _Job:
         record.append_dataset({
             "kind": "job", "job_id": self.job_id, "task": self.cfg.task, "check": self.cfg.check,
             "submitter": self.cfg.submitter, "repo": str(self.ws.source), "outcome": outcome,
-            "chunks": len(self.chunks),
+            "chunks": len(self.chunks), "infra_retries": self.infra_retries,
             "green_chunks": sum(c.status == "green" for c in self.chunks),
             "seconds": round(res.seconds, 1),
         })

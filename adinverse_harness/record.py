@@ -77,5 +77,6 @@ def save_final(job_id: str, result) -> None:
 
 
 def append_dataset(row: dict) -> None:
+    row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **row}
     with open(paths.home() / "dataset.jsonl", "a") as f:
         f.write(json.dumps(row, default=str) + "\n")
