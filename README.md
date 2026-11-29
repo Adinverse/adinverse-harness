@@ -28,7 +28,15 @@ Everything lives under `$ADIN_HARNESS_HOME` (default `~/.local/share/adinverse-h
 Optional, in the repo root:
 
 ```json
-{"setup": "npm ci", "link": ["node_modules"], "copy": [".env"]}
+{"setup": "npm ci", "copy": [".env"]}
+```
+
+or, to reuse the source repo's installed dependencies instead of installing per job:
+
+```json
+{"link": ["vendor/cache"], "copy": [".env"]}
 ```
 
 `setup` runs in the new worktree before the baseline check; `link` / `copy` name untracked paths to symlink or copy into it.
+
+Without a `setup`, ignored dependency dirs found in the source repo (`node_modules` at any depth, `.venv`, `venv`) are linked automatically. With a `setup`, they are not, since the setup rebuilds them and would write through the link into your checkout (`npm ci` deletes `node_modules` first). Set `"link_deps": true` to link them anyway. Explicit `link` entries always apply, so never `link` a path your `setup` rebuilds.

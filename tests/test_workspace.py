@@ -134,6 +134,25 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(workspace.EnvBroken):
             workspace.provision(ws2)
 
+    def test_setup_disables_dependency_links_unless_link_deps(self):
+        repo = make_repo({".gitignore": "node_modules/\n.adin/\n", "package.json": "{}"})
+        (repo / "node_modules" / "x").mkdir(parents=True)
+        (repo / "keep").mkdir()
+        (repo / ".adin").mkdir()
+        cfg = repo / ".adin" / "harness.json"
+        cfg.write_text(json.dumps({"setup": "true", "link": ["keep"]}))
+        ws = workspace.create(repo, "job8")
+        done = workspace.provision(ws)
+        self.assertFalse((ws.path / "node_modules").is_symlink())
+        self.assertNotIn("link node_modules", done)
+        self.assertIn("link keep", done)  # explicit links still apply
+        self.assertIn("link .adin", done)
+
+        cfg.write_text(json.dumps({"setup": "true", "link_deps": True}))
+        ws2 = workspace.create(repo, "job8b")
+        self.assertIn("link node_modules", workspace.provision(ws2))
+        self.assertTrue((ws2.path / "node_modules").is_symlink())
+
     def test_provision_excludes_unignored_link_without_touching_source(self):
         repo = make_repo({".gitignore": ".adin/\n", "a.txt": "a\n"})
         (repo / "shared").mkdir()  # empty dir: not dirty, not ignored

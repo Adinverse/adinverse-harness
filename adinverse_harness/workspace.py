@@ -259,9 +259,12 @@ def provision(ws: Workspace) -> list[str]:
             cfg = json.loads(cfg_path.read_text())
         except json.JSONDecodeError as e:
             raise EnvBroken(f"{cfg_path}: invalid JSON: {e}") from None
+        setup = cfg.get("setup")
+        if setup and not cfg.get("link_deps"):
+            # setup (e.g. `npm ci`) rebuilds the deps; through a link it would wipe the source's copy
+            links = [rel for rel in links if PurePosixPath(rel).name not in LINK_DIRS]
         links += [_config_rel(ws, p) for p in cfg.get("link", [])]
         copies += [_config_rel(ws, p) for p in cfg.get("copy", [])]
-        setup = cfg.get("setup")
 
     done: list[str] = []
     linked = []
