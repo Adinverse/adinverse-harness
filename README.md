@@ -7,7 +7,7 @@ Install: `ln -s "$PWD/adin-harness" ~/.local/bin/adin-harness`
 ## Commands
 
 - `adin-harness run "<task>" --check CMD [--brief TEXT|@file] [--repo .] [--wait 30m] [--timeout 2h] [--submitter claude] [--json]`
-- `adin-harness resume ID [--answer TEXT] [--json]`
+- `adin-harness resume ID [--answer TEXT] [--json]` (commit hand fixes in the job worktree first; resume refuses uncommitted changes, and ends the job green if the final check now passes)
 - `adin-harness status [ID]` (no ID: the last 10 jobs; with ID: the report)
 - `adin-harness show ID` (report plus each chunk's adin run ids; replay with `adin visualize --run <id>`)
 - `adin-harness clean ID` (removes the worktree; refuses while the job is running)
