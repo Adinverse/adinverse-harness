@@ -1,9 +1,11 @@
 import contextlib
 import io
 import json
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import os
 import unittest
 from pathlib import Path
@@ -11,7 +13,7 @@ from unittest import mock
 
 from adinverse_harness import cli, paths
 from tests.helpers import fake_adin, harness_home, make_repo
-from tests.test_job import FINAL, TWO_CHUNK_SCRIPT, calc_repo
+from tests.test_job import FINAL, ONE_CHUNK, TWO_CHUNK_SCRIPT, calc_repo, decompose
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -134,6 +136,35 @@ class CliTest(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
         self.assertIn("run", r.stdout)
+
+
+class SignalTest(unittest.TestCase):
+    def test_sigterm_lets_adin_restore_before_exit(self):
+        repo = calc_repo()
+        tmp = Path(tempfile.mkdtemp(prefix="harness-sig-"))
+        started, cleaned = tmp / "started", tmp / "cleaned"
+        script = [decompose(ONE_CHUNK),
+                  {"cmd": "run", "trap": {"started": str(started), "cleaned": str(cleaned),
+                                          "cleanup_s": 1, "sleep": 30}}]
+        with fake_adin(script):
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "adin-harness"), "run", "fix calc", "--check", FINAL,
+                 "--repo", str(repo), "--json"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            self.addCleanup(lambda: proc.poll() is None and proc.kill())
+            deadline = time.monotonic() + 20
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started.exists(), "fake adin never started")
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=40)
+            self.assertEqual(proc.returncode, 130, err)
+            self.assertTrue(cleaned.exists(), "adin was killed before it could restore")
+            jid = json.loads(out)["job_id"]
+            st = json.loads((paths.job_dir(jid) / "state.json").read_text())
+        self.assertEqual(st["status"], "interrupted")
+        self.assertEqual(st["chunks"][0]["status"], "pending")
 
 
 if __name__ == "__main__":

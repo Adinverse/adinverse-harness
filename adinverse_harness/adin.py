@@ -1,10 +1,14 @@
 """Thin subprocess wrapper around the `adin` CLI (always via --json)."""
 import json
+import signal
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import paths
+
+STOP_GRACE_S = 30  # how long an interrupted adin gets to restore its files before it is killed
 
 
 @dataclass
@@ -22,24 +26,57 @@ def _tail(text: str, n: int = 20) -> str:
     return "\n".join((text or "").splitlines()[-n:])
 
 
-def _invoke(args: list[str], repo: Path) -> AdinResult:
-    cmd = [paths.adin_bin(), *args, "--json", "--wait", "1m"]
+def _parse(code: int, stdout: str, stderr: str) -> AdinResult:
+    tail = _tail(stderr)
     try:
-        proc = subprocess.run(
-            cmd, cwd=str(repo), capture_output=True, text=True,
-            stdin=subprocess.DEVNULL,
-        )
-    except OSError as e:
-        return AdinResult(1, {"outcome": "error", "message": str(e)}, str(e))
-    tail = _tail(proc.stderr)
-    try:
-        data = json.loads(proc.stdout)
+        data = json.loads(stdout)
         if not isinstance(data, dict):
             raise ValueError("not an object")
     except ValueError:
-        code = 1 if proc.returncode == 0 else proc.returncode
-        return AdinResult(code, {"outcome": "error", "message": tail}, tail)
-    return AdinResult(proc.returncode, data, tail)
+        return AdinResult(1 if code == 0 else code, {"outcome": "error", "message": tail}, tail)
+    return AdinResult(code, data, tail)
+
+
+def _stop(proc: subprocess.Popen) -> AdinResult | None:
+    """Ctrl-C reached the harness: pass one SIGINT to adin, let it restore, kill only as a last resort.
+
+    adin runs in its own session, so the terminal's Ctrl-C reaches it only through here, once: a
+    second SIGINT must not cut its restore short. Further Ctrl-Cs on the harness keep waiting.
+    """
+    if proc.poll() is None:
+        try:
+            proc.send_signal(signal.SIGINT)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + STOP_GRACE_S
+    while True:
+        try:
+            out, err = proc.communicate(timeout=max(0.0, deadline - time.monotonic()))
+            return _parse(proc.returncode, out or "", err or "")
+        except KeyboardInterrupt:
+            continue
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            return None
+
+
+def _invoke(args: list[str], repo: Path) -> AdinResult:
+    cmd = [paths.adin_bin(), *args, "--json", "--wait", "1m"]
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(repo), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError as e:
+        return AdinResult(1, {"outcome": "error", "message": str(e)}, str(e))
+    try:
+        out, err = proc.communicate()
+    except KeyboardInterrupt as e:
+        res = _stop(proc)
+        e.unrestored = list((res.data.get("unrestored") or []) if res else ["? (adin was killed)"])
+        raise
+    return _parse(proc.returncode, out or "", err or "")
 
 
 def _common(args: list[str], brief_file, label, timeout_s) -> None:

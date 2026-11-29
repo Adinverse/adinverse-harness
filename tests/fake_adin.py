@@ -2,8 +2,26 @@
 """Stand-in for `adin` driven by a JSON script (env FAKE_ADIN_SCRIPT)."""
 import json
 import os
+import signal
 import sys
+import time
 from pathlib import Path
+
+
+def _trap(spec: dict) -> int:
+    """Wait for SIGINT like a real adin run: on it, "clean up" (slowly), mark it, exit 130."""
+    def on_int(signum, frame):
+        time.sleep(spec.get("cleanup_s", 1))
+        Path(spec["cleaned"]).write_text("restored\n")
+        print(json.dumps({"run_id": "trapped", "outcome": "interrupted", "exit_code": 130,
+                          "unrestored": []}))
+        sys.stdout.flush()
+        os._exit(130)
+
+    signal.signal(signal.SIGINT, on_int)
+    Path(spec["started"]).write_text(str(os.getpid()))
+    time.sleep(spec.get("sleep", 30))
+    return 97  # never signalled
 
 
 def main() -> int:
@@ -26,6 +44,8 @@ def main() -> int:
         p = Path(rel)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
+    if entry.get("trap"):
+        return _trap(entry["trap"])
     if entry.get("raw") is not None:
         sys.stdout.write(entry["raw"])
     else:

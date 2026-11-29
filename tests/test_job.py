@@ -723,6 +723,15 @@ class ResumeTests(JobCase):
         self.assertEqual(self.state["chunks"][0]["status"], "pending")
         self.assertIn("final.json", self.files)
 
+    def test_interrupt_names_files_adin_could_not_restore(self):
+        repo = calc_repo()
+        err = KeyboardInterrupt()
+        err.unrestored = ["calc.py"]
+        with mock.patch.object(job.adin, "run", side_effect=err):
+            res = self.run_job([decompose(TWO_CHUNKS)], repo)
+        self.assertEqual(res.outcome, "interrupted")
+        self.assertIn("not restored: calc.py", res.note)
+
     def test_resume_interrupted_restarts_chunk(self):
         repo = calc_repo()
         with mock.patch.object(job.adin, "run", side_effect=KeyboardInterrupt):

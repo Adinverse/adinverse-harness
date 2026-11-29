@@ -611,9 +611,12 @@ def _guarded(job: _Job, body) -> JobResult:
     except _TimedOut:
         _unrun(job)
         return job.finish("red", "job timed out")
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as e:
         _unrun(job)
-        return job.finish("interrupted", f"interrupted; worktree left at {job.ws.path}")
+        note = f"interrupted; worktree left at {job.ws.path}"
+        if getattr(e, "unrestored", None):
+            note += f"; adin left files not restored: {', '.join(e.unrestored)}"
+        return job.finish("interrupted", note)
 
 
 def run_job(cfg: JobConfig, *, sleep=time.sleep, clock=time.monotonic) -> JobResult:
