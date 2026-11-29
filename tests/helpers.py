@@ -50,3 +50,18 @@ def fake_adin(script: list[dict]):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+
+@contextlib.contextmanager
+def harness_home():
+    """Point ADIN_HARNESS_HOME at a throwaway dir; yield its Path."""
+    with tempfile.TemporaryDirectory(prefix="harness-home-") as tmp:
+        saved = os.environ.get("ADIN_HARNESS_HOME")
+        os.environ["ADIN_HARNESS_HOME"] = tmp
+        try:
+            yield Path(tmp)
+        finally:
+            if saved is None:
+                os.environ.pop("ADIN_HARNESS_HOME", None)
+            else:
+                os.environ["ADIN_HARNESS_HOME"] = saved

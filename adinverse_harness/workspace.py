@@ -1,0 +1,263 @@
+"""The job's isolated git worktree: creation, dirty-tree snapshot, provisioning.
+
+The source tree (the submitter's checkout) is only ever read, apart from
+`git worktree add/remove` and `git branch -d`.
+"""
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from adinverse_harness import paths
+
+SNAPSHOT_MSG = "harness base: snapshot of uncommitted work"
+FALLBACK_NAME = "adin-harness"
+FALLBACK_EMAIL = "adin-harness@localhost"
+LINK_DIRS = ("node_modules", ".venv", "venv")
+TOP_LINKS = (".adin", ".codegraph")
+
+
+class NotARepo(Exception):
+    pass
+
+
+class EnvBroken(Exception):
+    pass
+
+
+def _git(args: list[str], cwd: Path, check: bool = True) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=check,
+                          capture_output=True, text=True).stdout
+
+
+def _git_ok(args: list[str], cwd: Path) -> bool:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True).returncode == 0
+
+
+def _identity(cwd: Path) -> list[str]:
+    """-c overrides for whichever of user.name/user.email is unset."""
+    out = []
+    for key, fallback in (("user.name", FALLBACK_NAME), ("user.email", FALLBACK_EMAIL)):
+        if not _git(["config", key], cwd, check=False).strip():
+            out += ["-c", f"{key}={fallback}"]
+    return out
+
+
+def _commit_all(cwd: Path, message: str) -> str | None:
+    _git(["add", "-A"], cwd)
+    if _git_ok(["diff", "--cached", "--quiet"], cwd):
+        return None
+    _git([*_identity(cwd), "commit", "-q", "--no-verify", "-m", message], cwd)
+    return _git(["rev-parse", "HEAD"], cwd).strip()
+
+
+@dataclass
+class Workspace:
+    source: Path
+    path: Path
+    branch: str
+    base: str
+    subdir: str
+
+    @property
+    def cwd(self) -> Path:
+        return self.path / self.subdir if self.subdir else self.path
+
+    def commit(self, message: str) -> str | None:
+        return _commit_all(self.path, message)
+
+    def diff(self) -> str:
+        _git(["add", "-A", "-N"], self.path)
+        return _git(["diff", "--no-ext-diff", "--no-color", self.base], self.path)
+
+    def commits_since(self, rev: str) -> list[str]:
+        return _git(["rev-list", "--reverse", f"{rev}..HEAD"], self.path).split()
+
+    def head(self) -> str:
+        return _git(["rev-parse", "HEAD"], self.path).strip()
+
+
+def _dirty_entries(source: Path) -> list[str]:
+    """Paths (relative to toplevel) that differ from HEAD, incl. untracked non-ignored."""
+    raw = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], source)
+    fields = raw.split("\0")
+    out: list[str] = []
+    i = 0
+    while i < len(fields):
+        entry = fields[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy, rel = entry[:2], entry[3:]
+        out.append(rel)
+        if "R" in xy or "C" in xy:  # next field is the original path
+            out.append(fields[i])
+            i += 1
+    return out
+
+
+def _copy_path(src: Path, dst: Path) -> None:
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    elif dst.is_dir():
+        shutil.rmtree(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dst)
+    else:
+        shutil.copy2(src, dst)
+
+
+def _apply_snapshot(source: Path, worktree: Path, rels: list[str]) -> None:
+    for rel in dict.fromkeys(rels):
+        src, dst = source / rel, worktree / rel
+        if src.is_symlink() or src.is_file():
+            _copy_path(src, dst)
+        elif not src.exists():
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+        # directories (e.g. submodules) are left alone
+
+
+def create(cwd: Path, job_id: str) -> Workspace:
+    cwd = Path(cwd)
+    if not cwd.is_dir():
+        raise NotARepo(f"{cwd} is not a directory")
+    try:
+        top = Path(_git(["rev-parse", "--show-toplevel"], cwd).strip()).resolve()
+        subdir = _git(["rev-parse", "--show-prefix"], cwd).strip().rstrip("/")
+        head = _git(["rev-parse", "HEAD"], top).strip()
+    except subprocess.CalledProcessError as e:
+        raise NotARepo(f"{cwd} is not inside a git repository with a commit: "
+                       f"{(e.stderr or '').strip()}") from None
+
+    wt = paths.job_dir(job_id) / "worktree"
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    branch = f"harness/{job_id}"
+    _git(["worktree", "add", "-q", "-b", branch, str(wt), head], top)
+
+    base = head
+    dirty = _dirty_entries(top)
+    if dirty:
+        _apply_snapshot(top, wt, dirty)
+        base = _commit_all(wt, SNAPSHOT_MSG) or head
+    return Workspace(source=top, path=wt, branch=branch, base=base, subdir=subdir)
+
+
+def _ignored(source: Path, rel: str) -> bool:
+    return _git_ok(["check-ignore", "-q", "--", rel], source)
+
+
+def _exclude_pattern(rel: str) -> str:
+    escaped = "".join("\\" + c if c in "\\*?[]!#" else c for c in rel)
+    if escaped.endswith(" "):
+        escaped = escaped[:-1] + "\\ "
+    return "/" + escaped
+
+
+def _add_excludes(ws: Workspace, rels: list[str]) -> None:
+    if not rels:
+        return
+    p = Path(_git(["rev-parse", "--git-path", "info/exclude"], ws.path).strip())
+    if not p.is_absolute():
+        p = ws.path / p
+    p.parent.mkdir(parents=True, exist_ok=True)
+    existing = p.read_text().splitlines() if p.exists() else []
+    new = [pat for pat in dict.fromkeys(_exclude_pattern(r) for r in rels) if pat not in existing]
+    if new:
+        with p.open("a") as f:
+            if existing and existing[-1] != "":
+                f.write("\n")
+            f.write("\n".join(new) + "\n")
+
+
+def _scan(source: Path) -> tuple[list[str], list[str]]:
+    """(ignored dirs to link, ignored .env* files to copy), relative posix paths."""
+    links, envs = [], []
+    for dirpath, dirnames, filenames in os.walk(source):
+        here = Path(dirpath)
+        keep = []
+        for d in dirnames:
+            if d == ".git":
+                continue
+            if d in LINK_DIRS:
+                rel = (here / d).relative_to(source).as_posix()
+                if _ignored(source, rel):
+                    links.append(rel)
+                if d == "node_modules" or rel in links:
+                    continue
+            keep.append(d)
+        dirnames[:] = keep
+        for f in filenames:
+            if f.startswith(".env") and f != ".env.example":
+                rel = (here / f).relative_to(source).as_posix()
+                if _ignored(source, rel):
+                    envs.append(rel)
+    for name in TOP_LINKS:
+        if (source / name).is_dir() and _ignored(source, name):
+            links.append(name)
+    return sorted(links), sorted(envs)
+
+
+def _link(ws: Workspace, rel: str) -> bool:
+    src, dst = ws.source / rel, ws.path / rel
+    if not src.exists() or dst.exists() or dst.is_symlink():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(src, dst)
+    return True
+
+
+def _copy(ws: Workspace, rel: str) -> bool:
+    src, dst = ws.source / rel, ws.path / rel
+    if not src.exists():
+        return False
+    if src.is_dir() and not src.is_symlink():
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+    else:
+        _copy_path(src, dst)
+    return True
+
+
+def provision(ws: Workspace) -> list[str]:
+    links, copies = _scan(ws.source)
+    setup = None
+    cfg_path = ws.source / ".adin" / "harness.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text())
+        except json.JSONDecodeError as e:
+            raise EnvBroken(f"{cfg_path}: invalid JSON: {e}") from None
+        links += [str(p).strip("/") for p in cfg.get("link", [])]
+        copies += [str(p).strip("/") for p in cfg.get("copy", [])]
+        setup = cfg.get("setup")
+
+    done: list[str] = []
+    linked = []
+    for rel in dict.fromkeys(links):
+        if _link(ws, rel):
+            linked.append(rel)
+            done.append(f"link {rel}")
+    copied = []
+    for rel in dict.fromkeys(copies):
+        if _copy(ws, rel):
+            copied.append(rel)
+            done.append(f"copy {rel}")
+    _add_excludes(ws, linked + copied)
+
+    if setup:
+        r = subprocess.run(setup, shell=True, cwd=ws.path, capture_output=True, text=True)
+        if r.returncode != 0:
+            tail = (r.stdout + r.stderr).strip()[-2000:]
+            raise EnvBroken(f"setup `{setup}` exited {r.returncode}: {tail}")
+        done.append(f"setup {setup}")
+    return done
+
+
+def remove(ws: Workspace) -> None:
+    if ws.path.exists():
+        _git(["worktree", "remove", "--force", str(ws.path)], ws.source)
+    if _git_ok(["merge-base", "--is-ancestor", ws.branch, "HEAD"], ws.source):
+        _git(["branch", "-d", ws.branch], ws.source)

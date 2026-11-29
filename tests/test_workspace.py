@@ -1,0 +1,162 @@
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from adinverse_harness import paths, workspace
+from tests.helpers import harness_home, make_repo
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True,
+                          capture_output=True, text=True).stdout
+
+
+def status(cwd: Path) -> str:
+    return git(cwd, "status", "--porcelain", "--untracked-files=all")
+
+
+class WorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        self._home = harness_home()
+        self.home = self._home.__enter__()
+
+    def tearDown(self):
+        self._home.__exit__(None, None, None)
+
+    def test_clean_repo_worktree_at_head(self):
+        repo = make_repo({"a.txt": "a\n"})
+        before = status(repo)
+        ws = workspace.create(repo, "job1")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        self.assertEqual(ws.base, head)
+        self.assertEqual(ws.branch, "harness/job1")
+        self.assertEqual(ws.path, paths.job_dir("job1") / "worktree")
+        self.assertEqual(ws.source, repo.resolve())
+        self.assertIn("harness/job1", git(repo, "branch", "--list", "harness/job1"))
+        self.assertEqual((ws.path / "a.txt").read_text(), "a\n")
+        self.assertEqual(status(repo), before)
+        self.assertEqual(ws.head(), head)
+
+    def test_dirty_tree_snapshot(self):
+        repo = make_repo({"a.txt": "a\n", "gone.txt": "g\n", ".gitignore": "*.log\n"})
+        (repo / "a.txt").write_text("changed\n")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_new.py").write_text("def test(): pass\n")
+        (repo / "my file.txt").write_text("spaced\n")
+        script = repo / "run.sh"
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o755)
+        (repo / "noise.log").write_text("ignored\n")
+        (repo / "gone.txt").unlink()
+        before = status(repo)
+        source_head = git(repo, "rev-parse", "HEAD").strip()
+
+        ws = workspace.create(repo, "job2")
+
+        self.assertNotEqual(ws.base, source_head)
+        self.assertEqual(ws.head(), ws.base)
+        self.assertEqual((ws.path / "a.txt").read_text(), "changed\n")
+        self.assertTrue((ws.path / "tests" / "test_new.py").exists())
+        self.assertEqual((ws.path / "my file.txt").read_text(), "spaced\n")
+        self.assertTrue(os.stat(ws.path / "run.sh").st_mode & stat.S_IXUSR)
+        self.assertFalse((ws.path / "gone.txt").exists())
+        self.assertFalse((ws.path / "noise.log").exists())
+        self.assertEqual(status(ws.path), "")
+        self.assertIn("harness base: snapshot of uncommitted work",
+                      git(ws.path, "log", "-1", "--format=%s"))
+        self.assertEqual(status(repo), before)
+        self.assertEqual(git(repo, "rev-parse", "HEAD").strip(), source_head)
+
+    def test_run_from_subdir(self):
+        repo = make_repo({"pkg/m.py": "x = 1\n"})
+        ws = workspace.create(repo / "pkg", "job3")
+        self.assertEqual(ws.subdir, "pkg")
+        self.assertEqual(ws.cwd, ws.path / "pkg")
+        self.assertTrue((ws.cwd / "m.py").exists())
+
+    def test_not_a_repo_raises(self):
+        d = Path(tempfile.mkdtemp(prefix="harness-norepo-"))
+        try:
+            with self.assertRaises(workspace.NotARepo):
+                workspace.create(d, "job4")
+        finally:
+            shutil.rmtree(d)
+
+    def test_two_jobs_same_repo(self):
+        repo = make_repo({"a.txt": "a\n"})
+        a = workspace.create(repo, paths.new_job_id() + "a")
+        b = workspace.create(repo, paths.new_job_id() + "b")
+        self.assertNotEqual(a.path, b.path)
+        self.assertTrue(a.path.is_dir() and b.path.is_dir())
+        self.assertNotEqual(a.branch, b.branch)
+
+    def test_provision_links_nested_node_modules_once(self):
+        repo = make_repo({".gitignore": "node_modules/\n", "package.json": "{}",
+                          "apps/site/package.json": "{}"})
+        (repo / "node_modules" / "x" / "node_modules" / "y").mkdir(parents=True)
+        (repo / "apps" / "site" / "node_modules" / "z").mkdir(parents=True)
+        ws = workspace.create(repo, "job6")
+        done = workspace.provision(ws)
+        links = sorted(e for e in done if e.startswith("link "))
+        self.assertEqual(links, ["link apps/site/node_modules", "link node_modules"])
+        self.assertTrue((ws.path / "node_modules").is_symlink())
+        self.assertTrue((ws.path / "apps" / "site" / "node_modules").is_symlink())
+        self.assertTrue((ws.path / "node_modules" / "x" / "node_modules" / "y").is_dir())
+        self.assertEqual(status(ws.path), "")
+        self.assertIsNone(ws.commit("nothing"))
+
+    def test_provision_copies_env_and_runs_setup(self):
+        repo = make_repo({".gitignore": ".env\n.adin/\nsetup-ran\n", "a.txt": "a\n"})
+        (repo / ".env").write_text("SECRET=1\n")
+        (repo / ".adin").mkdir()
+        (repo / ".adin" / "harness.json").write_text(json.dumps({"setup": "touch setup-ran"}))
+        ws = workspace.create(repo, "job7")
+        done = workspace.provision(ws)
+        env = ws.path / ".env"
+        self.assertTrue(env.exists())
+        self.assertFalse(env.is_symlink())
+        self.assertEqual(env.read_text(), "SECRET=1\n")
+        self.assertIn("copy .env", done)
+        self.assertTrue((ws.path / "setup-ran").exists())
+        self.assertFalse((repo / "setup-ran").exists())
+        self.assertEqual(status(ws.path), "")
+
+        (repo / ".adin" / "harness.json").write_text(json.dumps({"setup": "exit 3"}))
+        ws2 = workspace.create(repo, "job7b")
+        with self.assertRaises(workspace.EnvBroken):
+            workspace.provision(ws2)
+
+    def test_commit_and_diff(self):
+        repo = make_repo({"a.txt": "a\n"})
+        ws = workspace.create(repo, "job8")
+        (ws.path / "new.txt").write_text("hello harness\n")
+        sha = ws.commit("x")
+        self.assertIsNotNone(sha)
+        self.assertEqual(sha, ws.head())
+        self.assertIn("hello harness", ws.diff())
+        self.assertEqual(ws.commits_since(ws.base), [sha])
+        self.assertIsNone(ws.commit("x"))
+        (ws.path / "untracked.txt").write_text("not yet committed\n")
+        self.assertIn("not yet committed", ws.diff())
+
+    def test_remove_keeps_unmerged_branch(self):
+        repo = make_repo({"a.txt": "a\n"})
+        ws = workspace.create(repo, "job9")
+        (ws.path / "b.txt").write_text("b\n")
+        ws.commit("b")
+        workspace.remove(ws)
+        self.assertFalse(ws.path.exists())
+        self.assertIn("harness/job9", git(repo, "branch", "--list", "harness/job9"))
+
+        ws2 = workspace.create(repo, "job9b")
+        workspace.remove(ws2)
+        self.assertEqual(git(repo, "branch", "--list", "harness/job9b"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
