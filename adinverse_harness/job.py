@@ -1,5 +1,6 @@
 """One harness job: worktree, baseline, decompose, chunks in order, final check, report."""
 import re
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -11,8 +12,6 @@ from .chunks import BadDecomposition, Chunk
 EXIT_CODES = {"green": 0, "red": 1, "server_down": 2, "ask": 3, "env_broken": 4, "busy": 5,
               "interrupted": 130}
 INFRA = {2: "server_down", 5: "busy"}
-ENV_BROKEN_RE = re.compile(
-    r"command not found|ModuleNotFoundError|Cannot find module|No such file or directory")
 CHECK_TIMEOUT_S = 600
 RETRY_HEADER = "\n\n# Your previous decomposition was unusable\n"
 
@@ -53,8 +52,32 @@ def run_check(cmd: str, cwd: Path) -> tuple[int | None, str]:
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
-def env_broken(rc: int | None, output: str) -> bool:
-    return rc == 127 or (rc not in (0, None) and bool(ENV_BROKEN_RE.search(output)))
+def _first_word(cmd: str) -> str:
+    """The check's program name, skipping leading VAR=value assignments."""
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        words = cmd.split()
+    for w in words:
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+            return w
+    return ""
+
+
+def env_broken(rc: int | None, output: str, cmd: str) -> bool:
+    """The check could not start (126/127, or the shell says its program is not found).
+
+    Deliberately narrow: a TDD-red baseline often fails with ModuleNotFoundError or
+    "No such file or directory", which is the task, not a broken environment.
+    """
+    if rc in (126, 127):
+        return True
+    if rc in (0, None):
+        return False
+    word = _first_word(cmd)
+    if not word:
+        return False
+    return any("not found" in line and word in line for line in output.splitlines())
 
 
 class _Job:
@@ -242,17 +265,19 @@ def _run_chunks(job: _Job) -> JobResult:
             note = _red_note(chunk) if outcome == "red" else f"stopped at chunk {chunk.n}"
             return job.finish(outcome, note)
     job.index = len(job.chunks)
+    job.save_state()
 
     rc, _ = run_check(job.cfg.check, job.ws.cwd)
     if rc != 0:
         gap = Chunk(n="gap", goal="Make the check pass: " + job.cfg.task, check=job.cfg.check,
                     needs_thinking=True, keep_green=False)
         job.chunks.append(gap)
+        job.index = len(job.chunks) - 1
         outcome = _run_chunk(job, gap)
-        job.index = len(job.chunks)
         if outcome != "green":
             note = _red_note(gap) if outcome == "red" else "stopped at the gap chunk"
             return job.finish(outcome, note)
+        job.index = len(job.chunks)
     if not job.ws.diff().strip():
         return job.finish("red", "no change: every chunk was green but the branch diff is empty")
     return job.finish("green")
@@ -271,7 +296,7 @@ def run_job(cfg: JobConfig, *, sleep=time.sleep, clock=time.monotonic) -> JobRes
         except workspace.EnvBroken as e:
             return job.finish("env_broken", str(e))
         rc, out = run_check(cfg.check, ws.cwd)
-        if env_broken(rc, out):
+        if env_broken(rc, out, cfg.check):
             return job.finish("env_broken", f"baseline check `{cfg.check}` could not run "
                                             f"(exit {rc}): {out.strip()[-500:]}")
         job.baseline = "green" if rc == 0 else "red"

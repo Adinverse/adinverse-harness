@@ -158,6 +158,35 @@ class JobTests(unittest.TestCase):
         self.assertEqual(res.exit_code, 4)
         self.assertEqual(self.calls, [])
 
+    def test_missing_module_baseline_is_not_env_broken(self):
+        repo = make_repo({"check.py": "import not_written_yet\n", ".gitignore": "__pycache__/\n"})
+        script = [decompose([{"goal": "write it", "check": "python3 check.py"}]),
+                  green_run("r1", {"not_written_yet.py": "X = 1\n"})]
+        res = self.run_job(script, repo, check="python3 check.py")
+        self.assertNotEqual(res.exit_code, 4, res.note)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertIn("--decompose", self.calls[0])
+
+    def test_file_not_found_in_test_output_is_not_env_broken(self):
+        check_py = "open('fixtures/data.txt')\n"
+        repo = make_repo({"check.py": check_py, ".gitignore": "__pycache__/\n"})
+        script = [decompose([{"goal": "add fixture", "check": "python3 check.py"}]),
+                  green_run("r1", {"fixtures/data.txt": "x\n"})]
+        res = self.run_job(script, repo, check="python3 check.py")
+        self.assertNotEqual(res.exit_code, 4, res.note)
+        self.assertEqual(res.outcome, "green", res.note)
+
+    def test_env_broken_rule(self):
+        self.assertTrue(job.env_broken(127, "", "definitely-not-a-command"))
+        self.assertTrue(job.env_broken(126, "", "./run.sh"))
+        self.assertTrue(job.env_broken(2, "sh: 1: npx: not found", "npx jest"))
+        self.assertTrue(job.env_broken(1, "bash: pytest: command not found", "CI=1 pytest -q"))
+        self.assertFalse(job.env_broken(2, "sh: 1: npx: not found", "echo npx"))
+        self.assertFalse(job.env_broken(1, "ModuleNotFoundError: No module named 'x'", "pytest"))
+        self.assertFalse(job.env_broken(1, "No such file or directory: 'a.txt'", "pytest"))
+        self.assertFalse(job.env_broken(1, "jest: 3 tests not found", "npx jest"))
+        self.assertFalse(job.env_broken(0, "npx: not found", "npx jest"))
+
     def test_baseline_green_chunk_check_replaced(self):
         repo = calc_repo()
         script = [decompose([{"goal": "fix calc", "check": "true"}]),
@@ -223,6 +252,18 @@ class JobTests(unittest.TestCase):
         self.assertTrue(res.chunks[1].goal.startswith("Make the check pass: "))
         gap_run = self.calls[3]
         self.assertEqual(gap_run[gap_run.index("--check") + 1], FINAL)
+
+    def test_red_gap_chunk_state_index_points_at_gap(self):
+        repo = calc_repo()
+        script = [
+            decompose([{"goal": "fix total", "check": ADD_CHECK}]),
+            green_run("r1", {"calc.py": HALF}),
+            {"cmd": "plan", "exit": 0, "json": {"run_id": "p2", "outcome": "planned", "plan": "x"}},
+            {"cmd": "run", "exit": 1, "json": {"run_id": "r2", "outcome": "red"}},
+        ]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "red")
+        self.assertEqual(self.state["chunks"][self.state["index"]]["n"], "gap")
 
     def test_report_text_and_json(self):
         repo = calc_repo()
