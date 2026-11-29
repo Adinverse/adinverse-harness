@@ -100,9 +100,14 @@ The owner picked A.
    gitignored heavy dirs that exist in the source repo (`node_modules` at any depth, `.venv`, `venv`) are
    symlinked into the worktree; `.env*` files are copied; `<repo>/.adin/` and `.codegraph/` are linked if ignored.
    An optional `<repo>/.adin/harness.json` lists extra paths to link or copy and a setup command to run once per
-   job. Known risk, accepted: a chunk that changes dependencies writes through the symlink into the source repo.
-   If the baseline check fails for environment reasons (command not found, module not found, before any test
-   runs), the job stops with exit 4 and says so; this is never counted as a model failure. Baseline: run the final check once and record whether it is red (expected) or already green.
+   job. With a `setup`, the auto-detected dependency dirs (`node_modules`, `.venv`, `venv`) are not linked (the
+   setup rebuilds them, and `npm ci` through a link would wipe the source repo's copy) unless `"link_deps": true`;
+   explicit `link` entries still apply, so a repo must not `link` what its setup rebuilds. Known risk, accepted: a
+   chunk that changes dependencies writes through the symlink into the source repo. The source tree is read with
+   `git --no-optional-locks status`, so not even its index is rewritten.
+   If the baseline check cannot run (exit 126/127, or a "not found" line naming the check's first word), the job
+   stops with exit 4 and says so; this is never counted as a model failure. A missing module or file in the
+   check's output is a normal TDD-red baseline, not a broken environment. Baseline: run the final check once and record whether it is red (expected) or already green.
 2. **Decompose.** `adin plan --decompose` with the task, final check and brief. Returns ordered chunks:
    `{n, goal, check, files, needs_thinking, depends_on}`. A chunk's check must be a runnable command. If the model
    cannot give one, the chunk uses the final check.
@@ -118,6 +123,13 @@ The owner picked A.
    - Exit 2 / 5 (server down, GPU busy) → wait with backoff and retry the same call; not counted as a failure.
    - Exit 3 (the model asks) → job stops with exit 3, the question goes back in the report; `resume --answer`
      continues via `adin run --resume`.
+   - Exit 130 (adin interrupted) → job `interrupted` (exit 130); exit 4 (adin could not start: bad arguments or
+     environment) → job `env_broken` (exit 4) with adin's message. Neither spends a ladder rung: the chunk goes
+     back to pending, and an interrupted answered run keeps its answer for the next resume. Ctrl-C or SIGTERM on
+     the harness is forwarded to adin as one SIGINT; the harness waits up to 30 s for adin to restore its files
+     and exit, and kills it only after that.
+   - A run whose report lists `unrestored` files (adin could not put them back) ends the job red with those
+     files named; the attempt records them.
    - Exit 1 (red) → recovery ladder, at most once each:
      a. **Re-plan:** `adin plan` with thinking on, given the failure (check digest, files touched), then execute
         again with the new plan.
@@ -180,8 +192,14 @@ can reuse `adin`'s `claude_tokens.py` later; not required for v1.
   per-chunk `keep_green` field the model sets; the harness accepts a baseline-green chunk check only on a
   `keep_green` chunk.
 - Fix by hand after a give-up: Claude commits the fix in the job worktree (the report names its path). `adin-harness
-  resume ID` finds the new commits since the last harness commit, re-runs that chunk's check, records those commits'
-  diff as the "Claude's fix" example, and continues with the next chunk. One command; no separate `record-fix`.
+  resume ID` finds the new commits since the last harness commit and first runs the final check: green on a
+  non-empty diff ends the job green, marks the current and every later unfinished chunk `fixed_by_hand`, and
+  records one "Claude's fix" example (chunk = the gave-up chunk's n, else `final`; diff = those commits). This
+  applies to every resumable job, e.g. a timed-out one. A red final check falls back to the per-chunk rule: re-run
+  the gave-up chunk's check, record those commits' diff as its fix, and continue with the next chunk (or, for a
+  job that was not given up on, continue where it stopped). One command; no separate `record-fix`.
+- The branch is what the job hands back, so uncommitted work never counts: `resume` refuses a worktree with
+  uncommitted changes (exit 4, naming the files), and a green finish on a dirty worktree is red instead.
 - The chunk plan goes to `adin run` through a new `--plan-file` input (the execute stage reads it as the plan, the way
   `--plan` hands its own plan over), so the plan never eats the job brief's 3k-token budget. That is the second
   small `adin` addition, next to `adin plan`.
