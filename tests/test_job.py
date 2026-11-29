@@ -41,6 +41,19 @@ def decompose(chunk_list: list, exit_code: int = 0) -> dict:
             "json": {"run_id": "p0", "outcome": "planned", "chunks": chunk_list}}
 
 
+def plan_entry(text: str, run_id: str = "p1") -> dict:
+    return {"cmd": "plan", "exit": 0, "json": {"run_id": run_id, "outcome": "planned", "plan": text}}
+
+
+def red_run(run_id: str, **extra) -> dict:
+    return {"cmd": "run", "exit": 1, "json": {"run_id": run_id, "outcome": "red", **extra}}
+
+
+def infra_run(code: int) -> dict:
+    return {"cmd": "run", "exit": code,
+            "json": {"outcome": {2: "server_down", 5: "busy"}[code]}}
+
+
 def green_run(run_id: str, write: dict | None = None) -> dict:
     entry = {"cmd": "run", "exit": 0, "json": {"run_id": run_id, "outcome": "green"}}
     if write:
@@ -63,7 +76,7 @@ def calc_repo(calc: str = BROKEN) -> Path:
     return make_repo({"calc.py": calc, "check.py": CHECK_PY, ".gitignore": "__pycache__/\n"})
 
 
-class JobTests(unittest.TestCase):
+class JobCase(unittest.TestCase):
     def setUp(self):
         # same-second, same-size rewrites of calc.py would otherwise hit a stale .pyc
         patch = mock.patch.dict(os.environ, {"PYTHONDONTWRITEBYTECODE": "1"})
@@ -74,7 +87,15 @@ class JobTests(unittest.TestCase):
         fake = fake_adin(script)
         calls = fake.__enter__()  # kept open for the test: the job home lives in its temp dir
         self.addCleanup(fake.__exit__, None, None, None)
-        res = job.run_job(JobConfig(task="fix calc", check=check, cwd=repo, **kw))
+        # fake time: sleeping is recorded and advances the clock, nothing really waits
+        self.sleeps, now = [], [0.0]
+
+        def sleep(s):
+            self.sleeps.append(s)
+            now[0] += s
+
+        res = job.run_job(JobConfig(task="fix calc", check=check, cwd=repo, **kw),
+                          sleep=sleep, clock=lambda: now[0])
         self.calls = calls()
         self.jdir = paths.job_dir(res.job_id)
         self.dataset = paths.home() / "dataset.jsonl"
@@ -85,6 +106,8 @@ class JobTests(unittest.TestCase):
         self.state = json.loads((self.jdir / "state.json").read_text())
         return res
 
+
+class JobTests(JobCase):
     def test_two_chunks_green(self):
         repo = calc_repo()
         before = status(repo)
@@ -219,7 +242,7 @@ class JobTests(unittest.TestCase):
         self.assertEqual([r["n"] for r in data["remaining"]], ["1", "2"])
         self.assertIn("remaining:", report.render_text(res))
 
-    def test_ask_stops_with_question(self):
+    def test_ask_stops_job(self):
         repo = calc_repo()
         script = [decompose(TWO_CHUNKS),
                   {"cmd": "run", "exit": 3, "json": {"run_id": "r9", "outcome": "ask",
@@ -229,13 +252,15 @@ class JobTests(unittest.TestCase):
         self.assertEqual(res.question, "which sign?")
         self.assertEqual(self.state["last_run_id"], "r9")
         self.assertEqual(self.state["status"], "ask")
+        self.assertEqual(self.state["chunks"][0]["status"], "asked")
+        self.assertEqual(self.state["index"], 0)
 
     def test_server_down_and_busy(self):
         for code, outcome in ((2, "server_down"), (5, "busy")):
             repo = calc_repo()
             script = [decompose(TWO_CHUNKS),
                       {"cmd": "run", "exit": code, "json": {"outcome": outcome}}]
-            res = self.run_job(script, repo)
+            res = self.run_job(script, repo, wait_s=0)
             self.assertEqual((res.outcome, res.exit_code), (outcome, code))
 
     def test_red_final_check_adds_gap_chunk(self):
@@ -283,6 +308,191 @@ class JobTests(unittest.TestCase):
         self.assertEqual(data["chunks"][0], {"n": "1", "goal": "fix total", "outcome": "green",
                                              "attempts": 1})
         self.assertEqual(data["remaining"], [])
+
+
+ONE_CHUNK = [{"goal": "fix calc", "check": FINAL}]
+SPLIT_TWO = [{"goal": "fix total", "check": ADD_CHECK}, {"goal": "fix mul", "check": MUL_CHECK}]
+
+
+def kinds(chunk) -> list[str]:
+    return [a["kind"] for a in chunk.attempts]
+
+
+class LadderTests(JobCase):
+    def decompose_calls(self) -> list:
+        return [c for c in self.calls if "--decompose" in c]
+
+    def test_red_then_replan_green(self):
+        repo = calc_repo()
+        script = [decompose(ONE_CHUNK),
+                  red_run("r1", check_detail="FAIL: mul", files=[{"path": "calc.py"}]),
+                  plan_entry("use * in mul"),
+                  green_run("r2", {"calc.py": FIXED})]
+        res = self.run_job(script, repo, brief="keep it small")
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual(kinds(res.chunks[0]), ["execute", "replan"])
+        self.assertEqual([c[0] for c in self.calls], ["plan", "run", "plan", "run"])
+        replan = self.calls[2]
+        self.assertNotIn("--decompose", replan)
+        brief = replan[replan.index("--brief") + 1].lstrip("@")
+        self.assertTrue(brief.endswith("chunks/1/replan-brief.md"), brief)
+        text = Path(brief).read_text()
+        self.assertTrue(text.startswith("keep it small\n\n# Previous attempt failed\n"), text)
+        self.assertIn("FAIL: mul", text)
+        self.assertIn("Files touched: calc.py", text)
+        run2 = self.calls[3]
+        plan_file = run2[run2.index("--plan-file") + 1]
+        self.assertEqual(Path(plan_file).read_text().strip(), "use * in mul")
+        self.assertEqual(self.state["status"], "green")
+
+    def test_red_replan_red_then_split_green(self):
+        repo = calc_repo()
+        script = [decompose(ONE_CHUNK),
+                  red_run("r1"), plan_entry("try again"), red_run("r2"),
+                  decompose(SPLIT_TWO),
+                  green_run("r3", {"calc.py": HALF}), green_run("r4", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual([c.n for c in res.chunks], ["1.1", "1.2"])
+        self.assertEqual([c.status for c in res.chunks], ["green", "green"])
+        split = self.decompose_calls()[1]
+        self.assertEqual(split[split.index("--max-chunks") + 1], "4")
+        self.assertEqual([c["n"] for c in self.state["chunks"]], ["1.1", "1.2"])
+        parents = {p["n"]: p for p in self.state["parents"]}
+        self.assertEqual(parents["1"]["status"], "green")
+        self.assertEqual(kinds(job.Chunk.from_dict(parents["1"])), ["execute", "replan"])
+        self.assertEqual(self.state["index"], 2)
+        self.assertIn("1", [r.get("n") for r in self.dataset_rows if r["kind"] == "chunk"])
+
+    def test_split_child_red_gives_up_without_second_split(self):
+        repo = calc_repo()
+        script = [decompose(TWO_CHUNKS),
+                  red_run("r1"), plan_entry("again"), red_run("r2"),
+                  decompose(SPLIT_TWO),
+                  red_run("r3"), plan_entry("child again"), red_run("r4"),
+                  decompose(SPLIT_TWO)]  # must not be used
+        res = self.run_job(script, repo)
+        self.assertEqual((res.outcome, res.exit_code), ("red", 1))
+        self.assertEqual(len(self.decompose_calls()), 2)
+        data = json.loads(report.render_json(res))
+        self.assertEqual([r["n"] for r in data["remaining"]], ["1.1", "1.2", "2"])
+        self.assertEqual(kinds(res.chunks[0]), ["execute", "replan"])
+        self.assertEqual(res.chunks[0].status, "gave_up")
+        parents = {p["n"]: p for p in self.state["parents"]}
+        self.assertEqual(parents["1"]["status"], "gave_up")
+        self.assertEqual(self.state["chunks"][self.state["index"]]["n"], "1.1")
+
+    def test_split_with_one_child_gives_up(self):
+        repo = calc_repo()
+        script = [decompose(TWO_CHUNKS),
+                  red_run("r1"), plan_entry("again"), red_run("r2"),
+                  decompose(SPLIT_TWO[:1])]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "red")
+        self.assertEqual([c.n for c in res.chunks], ["1", "2"])
+        self.assertEqual([c.status for c in res.chunks], ["gave_up", "pending"])
+        self.assertEqual(len(self.calls), 5)
+
+    def test_server_down_retried_with_backoff(self):
+        repo = calc_repo()
+        script = [decompose(ONE_CHUNK), infra_run(2), infra_run(2),
+                  green_run("r1", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual(self.sleeps, [30, 60])
+        self.assertEqual(res.chunks[0].attempts[:2],
+                         [{"kind": "infra", "exit_code": 2, "slept": 30},
+                          {"kind": "infra", "exit_code": 2, "slept": 60}])
+        self.assertEqual(kinds(res.chunks[0]), ["infra", "infra", "execute"])
+        self.assertEqual(json.loads(report.render_json(res))["chunks"][0]["attempts"], 1)
+        self.assertIn("chunks/1/attempts/1.json", self.files)
+
+    def test_busy_past_wait_is_exit_5(self):
+        repo = calc_repo()
+        script = [decompose(ONE_CHUNK)] + [infra_run(5)] * 4
+        res = self.run_job(script, repo, wait_s=100)
+        self.assertEqual((res.outcome, res.exit_code), ("busy", 5))
+        self.assertEqual(self.sleeps, [30, 60])
+        self.assertEqual(len([c for c in self.calls if c[0] == "run"]), 3)
+        self.assertEqual(res.chunks[0].status, "pending")
+        self.assertEqual(self.state["index"], 0)
+
+    def test_backoff_caps_at_240(self):
+        repo = calc_repo()
+        script = [decompose(ONE_CHUNK)] + [infra_run(2)] * 6 + [green_run("r1", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual(self.sleeps, [30, 60, 120, 240, 240, 240])
+
+    def test_decompose_infra_retried_and_counted(self):
+        repo = calc_repo()
+        script = [{"cmd": "plan", "exit": 2, "json": {"outcome": "server_down"}},
+                  decompose(ONE_CHUNK), green_run("r1", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual(self.sleeps, [30])
+        self.assertEqual(self.state["infra_retries"], 1)
+
+    def test_think_plan_infra_retried(self):
+        repo = calc_repo()
+        script = [decompose([{"goal": "fix calc", "check": FINAL, "needs_thinking": True}]),
+                  {"cmd": "plan", "exit": 5, "json": {"outcome": "busy"}},
+                  plan_entry("do it"), green_run("r1", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual(self.sleeps, [30])
+        self.assertEqual(kinds(res.chunks[0]), ["infra", "execute"])
+
+    def test_job_timeout_before_adin_call(self):
+        repo = calc_repo()
+        script = [decompose(TWO_CHUNKS)] + [infra_run(2)] * 5
+        res = self.run_job(script, repo, timeout_s=100)
+        self.assertEqual((res.outcome, res.exit_code), ("red", 1))
+        self.assertEqual(res.note, "job timed out")
+        self.assertEqual(self.sleeps, [30, 60, 120])  # 210s > 100s: no fourth call
+        self.assertEqual(len([c for c in self.calls if c[0] == "run"]), 3)
+        self.assertEqual([c.status for c in res.chunks], ["pending", "pending"])
+        data = json.loads(report.render_json(res))
+        self.assertEqual([r["n"] for r in data["remaining"]], ["1", "2"])
+        self.assertEqual(self.state["index"], 0)
+
+    def test_gap_chunk_when_final_red(self):
+        # gap red then replan green
+        repo = calc_repo()
+        script = [decompose([{"goal": "fix total", "check": ADD_CHECK}]),
+                  green_run("r1", {"calc.py": HALF}),
+                  plan_entry("fix mul"), red_run("r2"),
+                  plan_entry("really fix mul"), green_run("r3", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual([c.n for c in res.chunks], ["1", "gap"])
+        self.assertEqual(kinds(res.chunks[1]), ["execute", "replan"])
+        # gap red through the whole ladder (split gives one child) → red
+        repo = calc_repo()
+        script = [decompose([{"goal": "fix total", "check": ADD_CHECK}]),
+                  green_run("r1", {"calc.py": HALF}),
+                  plan_entry("fix mul"), red_run("r2"),
+                  plan_entry("really fix mul"), red_run("r3"),
+                  decompose(SPLIT_TWO[1:])]
+        res = self.run_job(script, repo)
+        self.assertEqual((res.outcome, res.exit_code), ("red", 1))
+        self.assertEqual(len(self.decompose_calls()), 2)
+        self.assertEqual(res.chunks[-1].status, "gave_up")
+        self.assertEqual(self.state["chunks"][self.state["index"]]["n"], "gap")
+
+    def test_gap_chunk_split_children(self):
+        repo = calc_repo()
+        script = [decompose([{"goal": "fix total", "check": ADD_CHECK}]),
+                  green_run("r1", {"calc.py": HALF}),
+                  plan_entry("fix mul"), red_run("r2"),
+                  plan_entry("really fix mul"), red_run("r3"),
+                  decompose([{"goal": "fix mul a", "check": MUL_CHECK},
+                             {"goal": "check all", "check": FINAL, "keep_green": True}]),
+                  green_run("r4", {"calc.py": FIXED}), green_run("r5")]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual([c.n for c in res.chunks], ["1", "gap.1", "gap.2"])
+        self.assertEqual({p["n"]: p["status"] for p in self.state["parents"]}, {"gap": "green"})
 
 
 if __name__ == "__main__":

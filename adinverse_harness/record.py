@@ -44,11 +44,16 @@ def chunk_dir(job_id: str, n: str) -> Path:
     return paths.job_dir(job_id) / "chunks" / n
 
 
-def save_plan(job_id: str, n: str, text: str) -> Path:
-    p = chunk_dir(job_id, n) / "plan.md"
+def save_plan(job_id: str, n: str, text: str, name: str = "plan.md") -> Path:
+    p = chunk_dir(job_id, n) / name
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text.rstrip() + "\n")
     return p
+
+
+def save_split(job_id: str, n: str, raw, children) -> None:
+    _write_json(chunk_dir(job_id, n) / "split.json",
+                {"raw": raw, "chunks": [c.to_dict() for c in children]})
 
 
 def save_attempt(job_id: str, chunk, attempt_no: int, adin_result) -> Path:

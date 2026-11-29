@@ -4,7 +4,12 @@ import json
 MAX_LINES = 40
 HEADERS = {"green": "GREEN", "red": "RED", "ask": "NEEDS ANSWER", "server_down": "SERVER DOWN",
            "busy": "GPU BUSY", "env_broken": "ENV BROKEN", "interrupted": "INTERRUPTED"}
-ICONS = {"green": "✓", "gave_up": "✗", "ask": "?"}
+ICONS = {"green": "✓", "gave_up": "✗", "asked": "?"}
+
+
+def tries(chunk) -> int:
+    """adin attempts that reached the model; infra waits (server down, busy) do not count."""
+    return sum(a.get("kind") != "infra" for a in chunk.attempts)
 
 
 def remaining(res) -> list:
@@ -15,7 +20,7 @@ def to_dict(res) -> dict:
     return {
         "job_id": res.job_id, "outcome": res.outcome, "exit_code": res.exit_code,
         "branch": res.branch, "worktree": res.worktree, "diff_path": res.diff_path,
-        "chunks": [{"n": c.n, "goal": c.goal, "outcome": c.status, "attempts": len(c.attempts)}
+        "chunks": [{"n": c.n, "goal": c.goal, "outcome": c.status, "attempts": tries(c)}
                    for c in res.chunks],
         "remaining": [{"n": c.n, "goal": c.goal} for c in remaining(res)],
         "question": res.question, "note": res.note, "seconds": round(res.seconds, 1),
@@ -43,9 +48,9 @@ def render_text(res) -> str:
               f" ({res.seconds:.0f}s)")
     chunk_lines = []
     for c in res.chunks:
-        tries = len(c.attempts)
+        k = tries(c)
         chunk_lines.append(f"  {ICONS.get(c.status, '…')} {c.n} {_one_line(c.goal, 80)}"
-                           f" ({tries} {'try' if tries == 1 else 'tries'})")
+                           f" ({k} {'try' if k == 1 else 'tries'})")
     tail = []
     if res.question:
         tail.append(f"question: {_one_line(res.question, 300)}")
