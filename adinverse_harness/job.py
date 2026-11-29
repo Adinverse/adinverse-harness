@@ -690,6 +690,40 @@ def _hand_fix(job: _Job, chunk: Chunk | None) -> JobResult:
     return _guarded(job, accept)
 
 
+def _final_by_hand(job: _Job, chunk: Chunk | None) -> JobResult | None:
+    """Claude's commits since the last harness commit may finish the whole job: if the final
+    check now passes on a non-empty diff, the job is green (one claude_fix row, every unfinished
+    chunk fixed_by_hand). None when there are no such commits or the final check is red."""
+    since = job.last_commit or job.ws.base
+    if not job.ws.commits_since(since):
+        return None
+    try:
+        rc, _ = run_check(job.cfg.check, job.ws.cwd)
+    except KeyboardInterrupt:
+        return job.result("interrupted", "interrupted before your fix was checked; job unchanged")
+    if rc != 0 or not job.ws.diff().strip():
+        return None
+    gave_up = chunk if chunk is not None and chunk.status == "gave_up" else None
+
+    def accept() -> JobResult:
+        record.append_dataset({
+            "kind": "claude_fix", "job_id": job.job_id, "chunk": gave_up.n if gave_up else "final",
+            "goal": gave_up.goal if gave_up else report.FINAL_GOAL + job.cfg.check,
+            "diff": job.ws.diff_range(since),
+        })
+        for c in job.chunks[job.index:] + job.parents:
+            if c.status not in chunks_mod.DONE:
+                c.status = "fixed_by_hand"
+        job.index = len(job.chunks)
+        job.last_commit = job.ws.head()
+        job.question, job.pending_answer = None, None
+        job.status = "running"
+        job.save_state()
+        return _finish_checked(job, rc)
+
+    return _guarded(job, accept)
+
+
 def _alive(pid) -> bool:
     """Another process with this pid exists (a job's runner that was not killed)."""
     if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
@@ -723,12 +757,16 @@ def resume_job(job_id: str, answer: str | None = None, *, sleep=time.sleep,
     dirty = job.ws.dirty()
     if dirty:  # the branch is what the job hands back: work that is not committed would be lost
         return job.refuse(f"commit or discard your changes in {job.ws.path} first: {_files(dirty)}")
+    final_red = chunk is None and job.chunks and job.status == "red"
+    done = None if final_red else _final_by_hand(job, chunk)  # final_red: _hand_fix(None) does it
+    if done is not None:
+        return done
     if job.status == "ask":
         job.question = None
         job.pending_answer = {"run_id": job.last_run_id, "answer": answer}
     elif chunk is not None and chunk.status == "gave_up":
         return _hand_fix(job, chunk)
-    elif chunk is None and job.chunks and job.status == "red":
+    elif final_red:
         return _hand_fix(job, None)  # every chunk done, the final check stayed red
     else:  # infra, interrupt, timeout or a killed process: continue where it stopped
         # an answer whose resumed run never got recorded (infra, Ctrl-C) is retried as is

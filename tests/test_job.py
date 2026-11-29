@@ -707,6 +707,36 @@ class ResumeTests(JobCase):
         self.assertNotEqual(self.state["last_commit"], sha)
         self.assertEqual(self.state["last_commit"], git(wt, "rev-parse", "HEAD").strip())
 
+    def test_resume_timed_out_job_after_full_hand_fix_is_green(self):
+        repo = calc_repo()
+        res = self.run_job([decompose(TWO_CHUNKS)] + [infra_run(2)] * 5, repo, timeout_s=100)
+        self.assertEqual((res.outcome, res.note), ("red", "job timed out"))
+        wt = Path(res.worktree)
+        commit_in(wt, {"calc.py": FIXED})
+        n = len(self.calls)
+        res = self.resume(res.job_id)
+        self.assertEqual((res.outcome, res.exit_code), ("green", 0), res.note)
+        self.assertEqual(len(self.calls), n)  # no adin call
+        self.assertEqual([c.status for c in res.chunks], ["fixed_by_hand", "fixed_by_hand"])
+        fix = self.rows("claude_fix")
+        self.assertEqual(len(fix), 1)
+        self.assertEqual(fix[0]["chunk"], "final")
+        self.assertIn("a * b", fix[0]["diff"])
+        self.assertEqual(json.loads(report.render_json(res))["remaining"], [])
+        self.assertEqual(self.state["last_commit"], git(wt, "rev-parse", "HEAD").strip())
+
+    def test_resume_gave_up_with_fix_for_everything_skips_later_chunks(self):
+        repo = calc_repo()
+        res = self.run_job(GIVE_UP_FIRST, repo)
+        commit_in(Path(res.worktree), {"calc.py": FIXED})
+        res = self.resume(res.job_id)
+        self.assertEqual((res.outcome, res.exit_code), ("green", 0), res.note)
+        self.assertEqual(len(self.calls), 5)  # chunk 2 never went to adin
+        self.assertEqual([c.status for c in res.chunks], ["fixed_by_hand", "fixed_by_hand"])
+        fix = self.rows("claude_fix")
+        self.assertEqual([(r["chunk"], r["goal"]) for r in fix], [("1", "fix total")])
+        self.assertIn("a * b", fix[0]["diff"])
+
     def test_resume_hand_fix_still_red_exit_1(self):
         repo = calc_repo()
         res = self.run_job(GIVE_UP_FIRST, repo)
