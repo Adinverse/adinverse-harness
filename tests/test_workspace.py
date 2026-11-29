@@ -107,8 +107,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue((ws.path / "node_modules").is_symlink())
         self.assertTrue((ws.path / "apps" / "site" / "node_modules").is_symlink())
         self.assertTrue((ws.path / "node_modules" / "x" / "node_modules" / "y").is_dir())
-        self.assertEqual(status(ws.path), "")
+        # a symlink is not matched by `node_modules/`, so both links are excluded
+        self.assertEqual(sorted(ws.excluded), ["apps/site/node_modules", "node_modules"])
         self.assertIsNone(ws.commit("nothing"))
+        self.assertNotIn("node_modules", ws.diff())
 
     def test_provision_copies_env_and_runs_setup(self):
         repo = make_repo({".gitignore": ".env\n.adin/\nsetup-ran\n", "a.txt": "a\n"})
@@ -124,12 +126,37 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("copy .env", done)
         self.assertTrue((ws.path / "setup-ran").exists())
         self.assertFalse((repo / "setup-ran").exists())
-        self.assertEqual(status(ws.path), "")
+        self.assertEqual(ws.excluded, [".adin"])  # symlink not matched by `.adin/`
+        self.assertIsNone(ws.commit("nothing"))
 
         (repo / ".adin" / "harness.json").write_text(json.dumps({"setup": "exit 3"}))
         ws2 = workspace.create(repo, "job7b")
         with self.assertRaises(workspace.EnvBroken):
             workspace.provision(ws2)
+
+    def test_provision_excludes_unignored_link_without_touching_source(self):
+        repo = make_repo({".gitignore": ".adin/\n", "a.txt": "a\n"})
+        (repo / "shared").mkdir()  # empty dir: not dirty, not ignored
+        (repo / ".adin").mkdir()
+        (repo / ".adin" / "harness.json").write_text(json.dumps({"link": ["shared"]}))
+        exclude = repo / ".git" / "info" / "exclude"
+        before = exclude.read_bytes() if exclude.exists() else None
+        ws = workspace.create(repo, "job10")
+        done = workspace.provision(ws)
+        self.assertIn("link shared", done)
+        self.assertTrue((ws.path / "shared").is_symlink())
+        self.assertEqual(sorted(ws.excluded), [".adin", "shared"])
+        self.assertEqual(sorted(workspace.read_excluded("job10")), [".adin", "shared"])
+        after = exclude.read_bytes() if exclude.exists() else None
+        self.assertEqual(after, before)
+
+        (ws.path / "chunk.txt").write_text("chunk work\n")
+        sha = ws.commit("chunk")
+        self.assertIsNotNone(sha)
+        files = git(ws.path, "show", "--name-only", "--format=", sha).split()
+        self.assertEqual(files, ["chunk.txt"])
+        self.assertNotIn("shared", ws.diff())
+        self.assertIn("chunk work", ws.diff())
 
     def test_commit_and_diff(self):
         repo = make_repo({"a.txt": "a\n"})

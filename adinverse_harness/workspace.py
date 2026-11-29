@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from adinverse_harness import paths
@@ -15,6 +15,7 @@ from adinverse_harness import paths
 SNAPSHOT_MSG = "harness base: snapshot of uncommitted work"
 FALLBACK_NAME = "adin-harness"
 FALLBACK_EMAIL = "adin-harness@localhost"
+PROVISIONED = "provisioned.json"
 LINK_DIRS = ("node_modules", ".venv", "venv")
 TOP_LINKS = (".adin", ".codegraph")
 
@@ -45,10 +46,15 @@ def _identity(cwd: Path) -> list[str]:
     return out
 
 
-def _commit_all(cwd: Path, message: str) -> str | None:
-    _git(["add", "-A"], cwd)
+def _pathspec(excluded: list[str]) -> list[str]:
+    return ["--", ".", *(f":(exclude,literal){p}" for p in excluded)]
+
+
+def _commit_all(cwd: Path, message: str, excluded: list[str] | tuple[str, ...] = ()) -> str | None:
+    _git(["add", "-A", *_pathspec(list(excluded))], cwd)
     if _git_ok(["diff", "--cached", "--quiet"], cwd):
         return None
+    # --no-verify: the source repo's hooks must not gate harness (local-model) commits.
     _git([*_identity(cwd), "commit", "-q", "--no-verify", "-m", message], cwd)
     return _git(["rev-parse", "HEAD"], cwd).strip()
 
@@ -60,17 +66,20 @@ class Workspace:
     branch: str
     base: str
     subdir: str
+    # provisioned paths not ignored in the worktree; kept out of commit() and diff()
+    excluded: list[str] = field(default_factory=list)
 
     @property
     def cwd(self) -> Path:
         return self.path / self.subdir if self.subdir else self.path
 
     def commit(self, message: str) -> str | None:
-        return _commit_all(self.path, message)
+        return _commit_all(self.path, message, self.excluded)
 
     def diff(self) -> str:
-        _git(["add", "-A", "-N"], self.path)
-        return _git(["diff", "--no-ext-diff", "--no-color", self.base], self.path)
+        spec = _pathspec(self.excluded)
+        _git(["add", "-A", "-N", *spec], self.path)
+        return _git(["diff", "--no-ext-diff", "--no-color", self.base, *spec], self.path)
 
     def commits_since(self, rev: str) -> list[str]:
         return _git(["rev-list", "--reverse", f"{rev}..HEAD"], self.path).split()
@@ -150,27 +159,10 @@ def _ignored(source: Path, rel: str) -> bool:
     return _git_ok(["check-ignore", "-q", "--", rel], source)
 
 
-def _exclude_pattern(rel: str) -> str:
-    escaped = "".join("\\" + c if c in "\\*?[]!#" else c for c in rel)
-    if escaped.endswith(" "):
-        escaped = escaped[:-1] + "\\ "
-    return "/" + escaped
-
-
-def _add_excludes(ws: Workspace, rels: list[str]) -> None:
-    if not rels:
-        return
-    p = Path(_git(["rev-parse", "--git-path", "info/exclude"], ws.path).strip())
-    if not p.is_absolute():
-        p = ws.path / p
-    p.parent.mkdir(parents=True, exist_ok=True)
-    existing = p.read_text().splitlines() if p.exists() else []
-    new = [pat for pat in dict.fromkeys(_exclude_pattern(r) for r in rels) if pat not in existing]
-    if new:
-        with p.open("a") as f:
-            if existing and existing[-1] != "":
-                f.write("\n")
-            f.write("\n".join(new) + "\n")
+def read_excluded(job_id: str) -> list[str]:
+    """The `excluded` list a previous provision() persisted for this job."""
+    p = paths.job_dir(job_id) / PROVISIONED
+    return json.loads(p.read_text()).get("excluded", []) if p.is_file() else []
 
 
 def _scan(source: Path) -> tuple[list[str], list[str]]:
@@ -245,7 +237,11 @@ def provision(ws: Workspace) -> list[str]:
         if _copy(ws, rel):
             copied.append(rel)
             done.append(f"copy {rel}")
-    _add_excludes(ws, linked + copied)
+    for rel in linked + copied:
+        if rel not in ws.excluded and not _ignored(ws.path, rel):
+            ws.excluded.append(rel)
+    (ws.path.parent / PROVISIONED).write_text(
+        json.dumps({"linked": linked, "copied": copied, "excluded": ws.excluded}, indent=2))
 
     if setup:
         r = subprocess.run(setup, shell=True, cwd=ws.path, capture_output=True, text=True)
