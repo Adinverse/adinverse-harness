@@ -37,6 +37,16 @@ class AdinWrapperTests(unittest.TestCase):
         self.assertIn("plan", argv)
         self.assertIn("--decompose", argv)
 
+    def test_resume_passes_answer_and_timeout(self):
+        repo = make_repo({"a.txt": "x"})
+        script = [{"cmd": "run", "exit": 0, "json": {"outcome": "green", "run_id": "r1"}}]
+        with fake_adin(script) as calls:
+            adin.resume("r1", "yes", repo, label="j/1", timeout_s=90)
+            argv = calls()[0]
+        self.assertEqual(argv[:5], ["run", "--resume", "r1", "--answer", "yes"])
+        self.assertEqual(argv[argv.index("--timeout") + 1], "90s")
+        self.assertEqual(argv[argv.index("--label") + 1], "j/1")
+
     def test_new_job_ids_differ(self):
         a, b = paths.new_job_id(), paths.new_job_id()
         self.assertNotEqual(a, b)

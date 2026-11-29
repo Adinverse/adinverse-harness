@@ -1,5 +1,6 @@
 """One harness job: worktree, baseline, decompose, chunks in order, final check, report."""
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -108,6 +109,10 @@ class _Job:
         self.last_run_id: str | None = None
         self.last_commit: str | None = None
         self.question: str | None = None
+        # an answer given to resume, kept until its `adin run --resume` is recorded
+        self.pending_answer: dict | None = None  # {"run_id", "answer"}
+        self.pid = os.getpid()  # the process running the job (saved; resume checks it)
+        self.saved_pid: int | None = None  # pid found in state.json by load()
         self.baseline = ""
         self.plan_paths: dict[str, str] = {}
         self.brief_file: Path | None = None
@@ -128,6 +133,7 @@ class _Job:
             "status": self.status, "last_run_id": self.last_run_id,
             "last_commit": self.last_commit, "baseline": self.baseline,
             "question": self.question, "plan_paths": self.plan_paths,
+            "pending_answer": self.pending_answer, "pid": self.pid,
         })
 
     @classmethod
@@ -153,6 +159,8 @@ class _Job:
         job.baseline = st.get("baseline", "")
         job.question = st.get("question")
         job.plan_paths = dict(st.get("plan_paths") or {})
+        job.pending_answer = st.get("pending_answer")
+        job.saved_pid = st.get("pid")
         return job
 
     def chunk_row(self, chunk: Chunk) -> None:
@@ -256,17 +264,12 @@ def _decompose(job: _Job) -> str | None:
     return None
 
 
-def _resume_run(run_id: str, answer: str, repo: Path, *, label: str,
-                timeout_s: int) -> adin.AdinResult:
-    """`adin run --resume` for _call; the resumed run keeps its own saved timeout."""
-    return adin.resume(run_id, answer, repo, label=label)
-
-
 def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
              kind: str = "execute", answer: str | None = None) -> adin.AdinResult:
     """One `adin run` of the chunk (after any infra retries), recorded as chunks/<n>/attempts/<k>.json.
 
-    With `answer`, it is `adin run --resume <last run> --answer ...` instead (same rung).
+    With `answer`, it is `adin run --resume <asked run> --answer ...` instead (same rung,
+    run id from job.pending_answer, which is cleared once the resumed run is recorded).
     An infra result that outlasted the wait is already on chunk.attempts as kind "infra".
     """
     label = f"{job.job_id}/{chunk.n}"
@@ -274,8 +277,8 @@ def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
         res = _call(job, adin.run, chunk.goal, chunk.check, job.ws.cwd, chunk=chunk,
                     brief_file=job.brief_file, plan_file=plan_file, label=label)
     else:
-        res = _call(job, _resume_run, job.last_run_id, answer, job.ws.cwd, chunk=chunk,
-                    label=label)
+        res = _call(job, adin.resume, job.pending_answer["run_id"], answer, job.ws.cwd,
+                    chunk=chunk, label=label)
     if res.exit_code in INFRA:
         return res
     k = len(chunk.runs()) + 1
@@ -286,6 +289,7 @@ def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
     }
     if answer is not None:
         entry.update(resumed=True, answer=answer)
+        job.pending_answer = None
     chunk.attempts.append(entry)
     if res.data.get("run_id"):
         job.last_run_id = res.data["run_id"]
@@ -652,6 +656,19 @@ def _hand_fix(job: _Job, chunk: Chunk | None) -> JobResult:
     return _guarded(job, accept)
 
 
+def _alive(pid) -> bool:
+    """Another process with this pid exists (a job's runner that was not killed)."""
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def resume_job(job_id: str, answer: str | None = None, *, sleep=time.sleep,
                clock=time.monotonic) -> JobResult:
     """Continue a stopped job: after a question (`answer`), a hand fix, an interrupt or infra.
@@ -666,14 +683,18 @@ def resume_job(job_id: str, answer: str | None = None, *, sleep=time.sleep,
         if not job.last_run_id:
             return job.refuse("nothing to resume (adin gave no run id to answer)")
         job.question = None
-    elif job.status not in ("red", "interrupted", "server_down", "busy"):
+        job.pending_answer = {"run_id": job.last_run_id, "answer": answer}
+    elif job.status == "running" and _alive(job.saved_pid):
+        return job.refuse(f"job is still running (pid {job.saved_pid})")
+    elif job.status not in ("red", "interrupted", "server_down", "busy", "running"):
         return job.refuse(f"nothing to resume (job is {job.status})")
     elif chunk is not None and chunk.status == "gave_up":
         return _hand_fix(job, chunk)
     elif chunk is None and job.chunks and job.status == "red":
         return _hand_fix(job, None)  # every chunk done, the final check stayed red
-    else:
-        answer = None
+    else:  # infra, interrupt, timeout or a killed process: continue where it stopped
+        # an answer whose resumed run never got recorded (infra, Ctrl-C) is retried as is
+        answer = job.pending_answer["answer"] if job.pending_answer else None
         for c in job.chunks:
             if c.status in ("running", "asked"):
                 c.status = "pending"

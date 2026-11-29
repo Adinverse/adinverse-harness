@@ -585,6 +585,70 @@ class ResumeTests(JobCase):
         brief = self.calls[3][self.calls[3].index("--brief") + 1].lstrip("@")
         self.assertIn("FAIL: mul", Path(brief).read_text())
 
+    def test_answer_survives_infra_on_resume(self):
+        repo = calc_repo()
+        script = [decompose(TWO_CHUNKS),
+                  {"cmd": "run", "exit": 3, "json": {"run_id": "r9", "outcome": "ask",
+                                                      "question": "which sign?"}},
+                  infra_run(2),
+                  green_run("r9", {"calc.py": HALF}), green_run("r2", {"calc.py": FIXED})]
+        res = self.run_job(script, repo, wait_s=0)
+        res = self.resume(res.job_id, "use plus")
+        self.assertEqual((res.outcome, res.exit_code), ("server_down", 2))
+        self.assertEqual(self.state["pending_answer"], {"run_id": "r9", "answer": "use plus"})
+        res = self.resume(res.job_id)
+        self.assertEqual(res.outcome, "green", res.note)
+        for i in (2, 3):
+            self.assertEqual(self.calls[i][:5], ["run", "--resume", "r9", "--answer", "use plus"])
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(kinds(res.chunks[0]), ["execute", "infra", "execute"])
+        self.assertIsNone(self.state["pending_answer"])
+
+    def test_answer_survives_interrupt_on_resume(self):
+        repo = calc_repo()
+        script = [decompose(ONE_CHUNK),
+                  {"cmd": "run", "exit": 3, "json": {"run_id": "r9", "outcome": "ask",
+                                                      "question": "which sign?"}},
+                  green_run("r9", {"calc.py": FIXED})]
+        res = self.run_job(script, repo)
+        with mock.patch.object(job.adin, "resume", side_effect=KeyboardInterrupt):
+            res = self.resume(res.job_id, "use plus")
+        self.assertEqual(res.exit_code, 130)
+        res = self.resume(res.job_id)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual(self.calls[2][:5], ["run", "--resume", "r9", "--answer", "use plus"])
+
+    def mark_running(self, job_id, pid):
+        p = paths.job_dir(job_id) / "state.json"
+        st = json.loads(p.read_text())
+        st["status"], st["pid"] = "running", pid
+        p.write_text(json.dumps(st))
+
+    def test_resume_running_job_with_dead_pid(self):
+        repo = calc_repo()
+        script = [decompose(TWO_CHUNKS), infra_run(2),
+                  green_run("r1", {"calc.py": HALF}), green_run("r2", {"calc.py": FIXED})]
+        res = self.run_job(script, repo, wait_s=0)
+        self.assertEqual(self.state["pid"], os.getpid())
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.mark_running(res.job_id, dead.pid)
+        res = self.resume(res.job_id)
+        self.assertEqual((res.outcome, res.exit_code), ("green", 0), res.note)
+
+    def test_resume_running_job_with_live_pid_refused(self):
+        repo = calc_repo()
+        res = self.run_job([decompose(TWO_CHUNKS), infra_run(2)], repo, wait_s=0)
+        live = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(live.wait)
+        self.addCleanup(live.kill)
+        self.mark_running(res.job_id, live.pid)
+        res = self.resume(res.job_id)
+        self.assertEqual(res.exit_code, 4)
+        self.assertIn(f"job is still running (pid {live.pid})", res.note)
+        self.assertEqual(self.state["status"], "running")
+        self.assertEqual(len(self.calls), 2)
+
     def test_resume_without_answer_exit_4(self):
         repo = calc_repo()
         script = [decompose(TWO_CHUNKS),

@@ -75,8 +75,8 @@ def run(goal: str, check: str, repo: Path, *, brief_file: Path | None = None,
     return _invoke(args, repo)
 
 
-def resume(run_id: str, answer: str, repo: Path, *, label: str = "") -> AdinResult:
+def resume(run_id: str, answer: str, repo: Path, *, label: str = "",
+           timeout_s: int | None = None) -> AdinResult:
     args = ["run", "--resume", run_id, "--answer", answer]
-    if label:
-        args += ["--label", label]
+    _common(args, None, label, timeout_s)
     return _invoke(args, repo)
