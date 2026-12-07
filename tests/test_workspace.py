@@ -116,11 +116,59 @@ class WorkspaceTests(unittest.TestCase):
         done = workspace.provision(ws)
         links = sorted(e for e in done if e.startswith("link "))
         self.assertEqual(links, ["link apps/site/node_modules", "link node_modules"])
-        self.assertTrue((ws.path / "node_modules").is_symlink())
-        self.assertTrue((ws.path / "apps" / "site" / "node_modules").is_symlink())
+        for rel in ("node_modules", "apps/site/node_modules"):  # a real dir of links, one per entry
+            self.assertTrue((ws.path / rel).is_dir() and not (ws.path / rel).is_symlink(), rel)
+        self.assertTrue((ws.path / "node_modules" / "x").is_symlink())
         self.assertTrue((ws.path / "node_modules" / "x" / "node_modules" / "y").is_dir())
-        # a symlink is not matched by `node_modules/`, so both links are excluded
-        self.assertEqual(sorted(ws.excluded), ["apps/site/node_modules", "node_modules"])
+        # real node_modules dirs are matched by `node_modules/`, so .gitignore keeps them out (no explicit exclude)
+        self.assertEqual(sorted(ws.excluded), [])
+        self.assertIsNone(ws.commit("nothing"))
+        self.assertNotIn("node_modules", ws.diff())
+
+    def test_workspace_package_link_points_at_job_worktree(self):
+        repo = make_repo({".gitignore": "node_modules/\n", "package.json": "{}", "packages/lib/index.js": "1\n"})
+        (repo / "node_modules" / "@scope").mkdir(parents=True)
+        os.symlink(Path("../../packages/lib"), repo / "node_modules" / "@scope" / "lib")
+        (repo / "node_modules" / ".vite").mkdir()
+        ws = workspace.create(repo, "jobws")
+        workspace.provision(ws)
+        link = ws.path / "node_modules" / "@scope" / "lib"
+        self.assertEqual(Path(os.readlink(link)), ws.path / "packages" / "lib")
+        self.assertFalse((ws.path / "node_modules" / ".vite").exists())
+
+    def test_pnpm_monorepo_links_nested_node_modules_and_never_installs(self):
+        link = ["node_modules", "apps/site/node_modules", "packages/lib/node_modules"]
+        repo = make_repo({
+            ".gitignore": "node_modules/\n", "package.json": "{}", "pnpm-lock.yaml": "",
+            "apps/site/package.json": "{}", "packages/lib/package.json": "{}",
+            ".adin/harness.json": json.dumps({"link": link}),
+        })
+        (repo / "node_modules" / ".pnpm" / "dep@1" / "node_modules" / "dep").mkdir(parents=True)
+        for pkg in ("apps/site", "packages/lib"):
+            nm = repo / pkg / "node_modules"
+            nm.mkdir(parents=True)
+            # pnpm: workspace package deps are symlinks into the root store
+            os.symlink(repo / "node_modules" / ".pnpm" / "dep@1" / "node_modules" / "dep", nm / "dep")
+        bindir = Path(tempfile.mkdtemp(prefix="harness-bin-"))
+        marker = bindir / "pnpm-ran"
+        stub = bindir / "pnpm"
+        stub.write_text(f"#!/bin/sh\necho \"$@\" >> {marker}\n")
+        stub.chmod(0o755)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{bindir}:{old_path}"
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+
+        ws = workspace.create(repo, "jobpnpm")
+        done = workspace.provision(ws)
+
+        self.assertEqual(sorted(done), sorted(f"link {p}" for p in link))  # once each, no setup
+        for rel in link:
+            dst = ws.path / rel
+            self.assertTrue(dst.is_dir() and not dst.is_symlink(), rel)
+            for entry in (repo / rel).iterdir():
+                self.assertEqual((dst / entry.name).resolve(), entry.resolve())
+        self.assertTrue((ws.path / "apps" / "site" / "node_modules" / "dep").exists())
+        self.assertFalse(marker.exists())  # pnpm was never run
         self.assertIsNone(ws.commit("nothing"))
         self.assertNotIn("node_modules", ws.diff())
 
@@ -163,7 +211,7 @@ class WorkspaceTests(unittest.TestCase):
         cfg.write_text(json.dumps({"setup": "true", "link_deps": True}))
         ws2 = workspace.create(repo, "job8b")
         self.assertIn("link node_modules", workspace.provision(ws2))
-        self.assertTrue((ws2.path / "node_modules").is_symlink())
+        self.assertTrue((ws2.path / "node_modules").is_dir())
 
     def test_provision_excludes_unignored_link_without_touching_source(self):
         repo = make_repo({".gitignore": ".adin/\n", "a.txt": "a\n"})

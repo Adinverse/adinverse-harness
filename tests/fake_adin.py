@@ -24,6 +24,33 @@ def _trap(spec: dict) -> int:
     return 97  # never signalled
 
 
+def _values(argv: list[str], flag: str) -> list[str]:
+    return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == flag]
+
+
+def _expectations(expect: dict, argv: list[str]) -> str:
+    """Check an entry's `expect` ({"kind": "...", "allow": [...], "hint": [...], "absent": [flags],
+    "present": [flags], "brief_has": [text]}) against argv."""
+    for flag, want in (("--kind", expect.get("kind")), ("--allow", expect.get("allow")),
+                       ("--hint", expect.get("hint")), ("--check", expect.get("check"))):
+        if want is None:
+            continue
+        got = _values(argv, flag)
+        if got != (want if isinstance(want, list) else [want]):
+            return f"{flag} expected {want!r}, got {got!r}"
+    for flag in expect.get("absent", []):
+        if flag in argv:
+            return f"{flag} must not be passed"
+    for flag in expect.get("present", []):
+        if flag not in argv:
+            return f"{flag} must be passed"
+    for text in expect.get("brief_has", []):
+        brief = "".join(Path(v[1:]).read_text() for v in _values(argv, "--brief") if v.startswith("@"))
+        if text not in brief:
+            return f"the brief must contain {text!r}"
+    return ""
+
+
 def main() -> int:
     script_path = os.environ["FAKE_ADIN_SCRIPT"]
     script = json.loads(Path(script_path).read_text())
@@ -40,6 +67,10 @@ def main() -> int:
         got = sys.argv[1] if len(sys.argv) > 1 else None
         print(f"fake_adin: expected cmd {entry['cmd']!r}, got {got!r}", file=sys.stderr)
         return 99
+    bad = _expectations(entry.get("expect", {}), sys.argv[2:])
+    if bad:
+        print(f"fake_adin: {bad}", file=sys.stderr)
+        return 96
     for rel, content in entry.get("write", {}).items():
         p = Path(rel)
         p.parent.mkdir(parents=True, exist_ok=True)

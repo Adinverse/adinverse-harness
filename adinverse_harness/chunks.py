@@ -26,6 +26,15 @@ class Chunk:
     status: str = "pending"
     attempts: list[dict] = field(default_factory=list)
     check_replaced: bool = False
+    # plan-driven chunks (`run --plan`): adin --kind, its file allow-list, the task's
+    # test files, the check for the test-first step, the layer and the plan task's text
+    kind: str = ""
+    allow: list[str] = field(default_factory=list)
+    tests: list[str] = field(default_factory=list)
+    test_check: str = ""
+    layer: str = ""
+    body: str = ""
+    may_skip: bool = False  # a file-split part: its files may need no change, so done needs no diff
 
     def to_dict(self) -> dict:
         return asdict(self)

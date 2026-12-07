@@ -1,14 +1,16 @@
 """One harness job: worktree, baseline, decompose, chunks in order, final check, report."""
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 
-from . import adin, chunks as chunks_mod, paths, record, report, workspace
+from . import adin, chunks as chunks_mod, paths, plan as plan_mod, record, report, workspace
 from .chunks import RUN_KINDS, BadDecomposition, Chunk
 
 EXIT_CODES = {"green": 0, "red": 1, "server_down": 2, "ask": 3, "env_broken": 4, "busy": 5,
@@ -19,6 +21,9 @@ RETRY_HEADER = "\n\n# Your previous decomposition was unusable\n"
 FAILED_HEADER = "\n\n# Previous attempt failed\n"
 BACKOFF_S = (30, 60, 120, 240)  # then 240 for every later retry
 SPLIT_MAX_CHUNKS = 4
+# the first line of an adin report that stopped because the chunk's files do not fit one context
+# (adinverse_agent.agent.THRASH_NOTE)
+THRASH_NOTE = "context thrash"
 
 
 @dataclass
@@ -31,6 +36,7 @@ class JobConfig:
     wait_s: int = 1800
     timeout_s: int = 7200
     max_chunks: int = 12
+    plan_file: str = ""  # superpowers plan: chunks come from it, not from adin's decompose
 
 
 @dataclass
@@ -46,6 +52,7 @@ class JobResult:
     note: str = ""
     seconds: float = 0.0
     check: str = ""  # the job's final check (the report names it when only it is left)
+    review: dict | None = None  # review loop of a plan job (rounds, open findings): never fails a job
 
 
 class NoSuchJob(Exception):
@@ -149,7 +156,11 @@ class _Job:
         self.baseline = ""
         # untracked files the job's own final check created: tolerated, never committed
         self.check_artifacts: list[str] = []
+        self.review: dict | None = None
         self.plan_paths: dict[str, str] = {}
+        # split parent n -> questions its earlier parts asked (answered "a later part finishes it"); the last part
+        # gets them in its brief
+        self.part_questions: dict[str, list[str]] = {}
         self.brief_file: Path | None = None
         if cfg.brief.strip():
             self.brief_file = self.dir / "brief.md"
@@ -169,7 +180,7 @@ class _Job:
             "last_commit": self.last_commit, "baseline": self.baseline,
             "question": self.question, "plan_paths": self.plan_paths,
             "pending_answer": self.pending_answer, "pid": self.pid,
-            "check_artifacts": self.check_artifacts,
+            "check_artifacts": self.check_artifacts, "part_questions": self.part_questions,
         })
 
     @classmethod
@@ -194,6 +205,7 @@ class _Job:
         job.pending_answer = st.get("pending_answer")
         job.saved_pid = st.get("pid")
         job.check_artifacts = list(st.get("check_artifacts") or [])
+        job.part_questions = {k: list(v) for k, v in (st.get("part_questions") or {}).items()}
         return job
 
     def chunk_row(self, chunk: Chunk) -> None:
@@ -212,7 +224,7 @@ class _Job:
             exit_code=EXIT_CODES[outcome] if exit_code is None else exit_code,
             chunks=self.chunks, branch=self.ws.branch, worktree=str(self.ws.path),
             diff_path=str(self.dir / "diff"), question=self.question, note=note,
-            seconds=self.clock() - self.start, check=self.cfg.check,
+            seconds=self.clock() - self.start, check=self.cfg.check, review=self.review,
         )
 
     def refuse(self, note: str) -> JobResult:
@@ -235,6 +247,39 @@ class _Job:
         return res
 
 
+def _protected(job: _Job) -> list[str]:
+    """`protect` of .adin/harness.json: paths no adin run may edit."""
+    p = plan_mod.load_config(job.ws.source).get("protect")
+    return [str(x) for x in p] if isinstance(p, list) else []
+
+
+def _run_extras(job: _Job) -> dict:
+    """Options from harness.json that every `adin run` gets: `protect` and `steps`."""
+    out: dict = {}
+    if prot := _protected(job):
+        out["protect"] = prot
+    steps = plan_mod.load_config(job.ws.source).get("steps")
+    if isinstance(steps, int) and not isinstance(steps, bool) and steps > 0:
+        out["steps"] = steps
+    return out
+
+
+STEPS_FREE_UNITS = 2   # a chunk touching this many files and test files runs on the base step budget
+STEPS_PER_UNIT = 10    # each file or test file beyond that adds this many steps
+STEPS_MAX_X = 2        # never more than this many times the base budget
+
+
+def _test_paths(check: str) -> set[str]:
+    return set(re.findall(r"[\w./-]+\.(?:test|spec)\.\w+", check or ""))
+
+
+def chunk_steps(base: int, chunk: Chunk) -> int:
+    """The step budget for one chunk's run, scaled with its size: the files it changes plus its
+    test files (tests, or the test paths in its check), so a big feature chunk is not held to a small one's budget."""
+    units = len(set(chunk.files) | (set(chunk.tests) or _test_paths(chunk.check)))  # allow adds only barrels
+    return min(base + STEPS_PER_UNIT * max(0, units - STEPS_FREE_UNITS), base * STEPS_MAX_X)
+
+
 def _call(job: _Job, fn, *args, chunk: Chunk | None = None, **kw) -> adin.AdinResult:
     """Every adin call goes through here: job deadline, then infra retries with backoff.
 
@@ -247,6 +292,11 @@ def _call(job: _Job, fn, *args, chunk: Chunk | None = None, **kw) -> adin.AdinRe
     while True:
         if job.clock() > job.deadline:
             raise _TimedOut
+        if fn is adin.run:
+            extras = _run_extras(job)
+            if chunk is not None and "steps" in extras:
+                extras["steps"] = chunk_steps(extras["steps"], chunk)
+            kw = {**extras, **kw}
         res = fn(*args, timeout_s=job.timeout(), **kw)
         if res.exit_code not in INFRA:
             return res
@@ -268,6 +318,12 @@ def _call(job: _Job, fn, *args, chunk: Chunk | None = None, **kw) -> adin.AdinRe
 def _decompose(job: _Job) -> str | None:
     """Fill job.chunks; return an infra outcome if adin is unavailable, else None."""
     cfg = job.cfg
+    if cfg.plan_file:
+        tasks = plan_mod.parse(Path(cfg.plan_file).read_text())
+        job.chunks = plan_mod.build_chunks(tasks, cfg.check, plan_mod.load_config(job.ws.source))
+        record.save_decompose(job.job_id, [{"plan": cfg.plan_file, "tasks": [t.to_dict() for t in tasks]}],
+                              job.chunks)
+        return None
     log: list[dict] = []
     brief_file = job.brief_file
     for attempt in (1, 2):
@@ -300,6 +356,143 @@ def _decompose(job: _Job) -> str | None:
     return None
 
 
+def _existing(job: _Job, rels: list[str]) -> list[str]:
+    return [r for r in rels if (job.ws.cwd / r).exists()]
+
+
+def _known_red(chunk: Chunk) -> bool:
+    """The chunk's check is red on the tree the next run starts from: test-first saw its test fail (and
+    committed nothing after), every earlier run of this chunk ended red and restored its files, and the
+    chunk check contains that test command."""
+    failing = any(a.get("kind") == "test_first" and a.get("outcome") == "failing" for a in chunk.attempts)
+    return bool(failing and chunk.test_check and chunk.test_check in chunk.check
+                and all(r.get("outcome") != "green" for r in chunk.runs()))
+
+
+def _red_out(chunk: Chunk) -> Path | None:
+    """The saved output of the failing run `_known_red` relies on, when it is still on disk."""
+    for a in reversed(chunk.attempts):
+        if a.get("kind") == "test_first" and a.get("outcome") == "failing":
+            out = Path(a["out"]) if a.get("out") else None
+            return out if out is not None and out.is_file() else None
+    return None
+
+
+def _save_red(path: Path, rc: int | None, out: str) -> str:
+    """Keep a failing check's output for the agent run that skips its own baseline; "" when it passed."""
+    if rc in (0, None):
+        return ""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(out)
+    except OSError:
+        return ""
+    return str(path)
+
+
+PART_QUESTIONS_HEADER = "\n\n# Questions earlier parts of this task left open\n"
+
+
+def _chunk_brief(job: _Job, chunk: Chunk) -> Path | None:
+    """The job brief, plus the plan task's own text for a plan chunk, plus, for the last part of a split, the
+    questions its earlier parts asked (otherwise the last part may guess the right change while the answer was dropped)."""
+    asked = [] if chunk.may_skip or not _is_child(chunk) else job.part_questions.get(chunk.n.rsplit(".", 1)[0], [])
+    if not chunk.body and not asked:
+        return job.brief_file
+    text = job.cfg.brief
+    if chunk.body:
+        text += "\n\n# Plan task\n" + chunk.body + "\n"
+    if asked:
+        text += PART_QUESTIONS_HEADER + "".join(f"- {q}\n" for q in asked)
+    p = record.chunk_dir(job.job_id, chunk.n) / "brief.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    return p
+
+
+TEST_FIRST_TRIES = 2
+
+
+def _test_first(job: _Job, chunk: Chunk) -> str | None:
+    """Plan chunks: `adin run --kind add-test` until the task's test exists and fails.
+
+    The harness inverts the check: the step is green when adin exits 0 and the scoped
+    test then FAILS. Returns None to go on to the code run (also when the task has no test
+    file: skipped, said on the chunk), an infra outcome, or "red" when two tries gave no
+    failing test (the chunk is gave_up: the job stops, Claude fixes by hand). A question from
+    adin here counts as a red try.
+    """
+    if not chunk.kind or any(a.get("kind") == "test_first" and a.get("outcome") in ("failing", "skipped")
+                             for a in chunk.attempts):
+        return None
+    if not chunk.tests:
+        chunk.attempts.append({"kind": "test_first", "outcome": "skipped",
+                               "why": "no test file in the plan task"})
+        job.save_state()
+        return None
+    if all((job.ws.cwd / t).is_file() for t in chunk.tests):
+        if chunk.test_check == job.cfg.check and job.baseline == "red" and job.ws.head() == job.ws.base:
+            # the job's baseline just ran this very check on this very tree: no second run
+            chunk.attempts.append({"kind": "test_first", "outcome": "failing",
+                                   "why": "the test already exists and fails (job baseline)",
+                                   "out": str(job.dir / "baseline.out")})
+            job.save_state()
+            return None
+        rc, out = run_check(chunk.test_check, job.ws.cwd)
+        if rc not in (0, None) and not env_broken(rc, out, chunk.test_check):
+            chunk.attempts.append({"kind": "test_first", "outcome": "failing",
+                                   "why": "the test already exists and fails",
+                                   "out": _save_red(job.dir / f"red-{chunk.n}.out", rc, out)})
+            job.save_state()
+            return None
+    goal = f"write the failing test for: {chunk.goal}"
+    for _ in range(TEST_FIRST_TRIES):
+        k = sum(a.get("kind") == "test_first" and a.get("outcome") == "red" for a in chunk.attempts) + 1
+        if k > TEST_FIRST_TRIES:
+            break
+        res = _call(job, adin.run, goal, chunk.test_check, job.ws.cwd, chunk=chunk,
+                    brief_file=_chunk_brief(job, chunk), label=f"{job.job_id}/{chunk.n}/test",
+                    kind="add-test", allow=chunk.tests, hints=_existing(job, chunk.tests))
+        if res.exit_code in INFRA:
+            chunk.status = "pending"
+            job.save_state()
+            return INFRA[res.exit_code]
+        record.save_test_first(job.job_id, chunk, k, res)
+        entry = {"kind": "test_first", "k": k, "run_id": res.data.get("run_id"),
+                 "exit_code": res.exit_code}
+        chunk.attempts.append(entry)
+        if res.data.get("run_id"):
+            job.last_run_id = res.data["run_id"]
+        unrestored = res.data.get("unrestored")
+        if res.exit_code in (4, 130):
+            entry["outcome"] = "stopped"
+            job.save_state()
+            _adin_stop(job, res, unrestored if isinstance(unrestored, list) else None)
+        if res.ok:
+            rc, out = run_check(chunk.test_check, job.ws.cwd)
+            if rc == 0:
+                entry.update(outcome="red", why="the test already passes")
+            elif env_broken(rc, out, chunk.test_check):
+                entry.update(outcome="red", why=f"the test command could not run (exit {rc})")
+            else:
+                entry["outcome"] = "failing"
+                entry["out"] = _save_red(job.dir / f"red-{chunk.n}.out", rc, out)
+                entry["commit"] = job.ws.commit(f"harness {chunk.n} test: {chunk.goal[:50]}",
+                                                job.check_artifacts)
+                if entry["commit"]:
+                    job.last_commit = job.ws.head()
+                job.save_state()
+                return None
+        else:
+            entry.update(outcome="red", why=f"adin exited {res.exit_code}"
+                                            f" ({res.data.get('outcome')})")
+        job.save_state()
+    chunk.status = "gave_up"
+    job.save_state()
+    job.chunk_row(chunk)
+    return "red"
+
+
 def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
              kind: str = "execute", answer: str | None = None) -> adin.AdinResult:
     """One `adin run` of the chunk (after any infra retries), recorded as chunks/<n>/attempts/<k>.json.
@@ -310,8 +503,14 @@ def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
     """
     label = f"{job.job_id}/{chunk.n}"
     if answer is None:
+        extra = {}
+        if chunk.kind:
+            # tests and source files open from the start (the agent preloads its hints)
+            extra = {"kind": chunk.kind, "allow": chunk.allow,
+                     "hints": _existing(job, list(dict.fromkeys(chunk.tests + chunk.files))),
+                     "baseline_red": _known_red(chunk), "baseline_out": _red_out(chunk), "may_skip": chunk.may_skip}
         res = _call(job, adin.run, chunk.goal, chunk.check, job.ws.cwd, chunk=chunk,
-                    brief_file=job.brief_file, plan_file=plan_file, label=label)
+                    brief_file=_chunk_brief(job, chunk), plan_file=plan_file, label=label, **extra)
     else:
         res = _call(job, adin.resume, job.pending_answer["run_id"], answer, job.ws.cwd,
                     chunk=chunk, label=label)
@@ -319,6 +518,9 @@ def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
         return res
     k = len(chunk.runs()) + 1
     record.save_attempt(job.job_id, chunk, k, res)
+    q = res.data.get("question")
+    if chunk.may_skip and _is_child(chunk) and res.exit_code != 3 and isinstance(q, str) and q.strip():
+        job.part_questions.setdefault(chunk.n.rsplit(".", 1)[0], []).append(f"part {chunk.n}: {q.strip()}")
     entry = {
         "k": k, "kind": kind, "run_id": res.data.get("run_id"), "exit_code": res.exit_code,
         "outcome": res.data.get("outcome"), "plan_file": str(plan_file) if plan_file else None,
@@ -375,27 +577,46 @@ def _failure_brief(job: _Job, chunk: Chunk, data: dict, name: str) -> Path:
     return p
 
 
-def _split(job: _Job, chunk: Chunk, brief_file: Path) -> tuple[list[Chunk], str | None]:
+def _split(job: _Job, chunk: Chunk, brief_file: Path, by_files: bool = False) -> tuple[list[Chunk], str | None]:
     """`adin plan --decompose` on this chunk alone → (children, infra outcome or None).
 
+    A plan chunk whose files do not fit one context (`by_files`), or whose decompose gives no parts, is split by
+    its files instead: the decompose has to read the same files and runs out of context the same way.
     Fewer than 2 usable children means no split (empty list).
     """
-    res = _call(job, adin.plan, chunk.goal, job.ws.cwd, chunk=chunk, check=chunk.check,
-                brief_file=brief_file, decompose=True, max_chunks=SPLIT_MAX_CHUNKS,
-                label=f"{job.job_id}/{chunk.n}/split")
-    _adin_stop(job, res)
-    if res.exit_code in INFRA:
-        return [], INFRA[res.exit_code]
-    raw = res.data.get("chunks")
     children: list[Chunk] = []
-    if res.ok:
-        try:
-            children = chunks_mod.validate(raw if isinstance(raw, list) else [], chunk.check,
-                                           prefix=f"{chunk.n}.", max_chunks=SPLIT_MAX_CHUNKS)
-        except BadDecomposition:
-            children = []
-    record.save_split(job.job_id, chunk.n, {"exit_code": res.exit_code, "data": res.data},
-                      children)
+    data: dict = {"by_files": True}
+    if not by_files:
+        res = _call(job, adin.plan, chunk.goal, job.ws.cwd, chunk=chunk, check=chunk.check,
+                    brief_file=brief_file, decompose=True, max_chunks=SPLIT_MAX_CHUNKS,
+                    label=f"{job.job_id}/{chunk.n}/split")
+        _adin_stop(job, res)
+        if res.exit_code in INFRA:
+            return [], INFRA[res.exit_code]
+        raw = res.data.get("chunks")
+        data = {"exit_code": res.exit_code, "data": res.data}
+        if res.ok:
+            try:
+                children = chunks_mod.validate(raw if isinstance(raw, list) else [], chunk.check,
+                                               prefix=f"{chunk.n}.", max_chunks=SPLIT_MAX_CHUNKS)
+            except BadDecomposition:
+                children = []
+    if chunk.kind and len(children) < 2:
+        children = plan_mod.split_by_files(chunk, plan_mod.load_config(job.ws.source), SPLIT_MAX_CHUNKS, job.ws.cwd)
+        known = [a for a in chunk.attempts if a.get("kind") == "test_first" and a.get("outcome") == "failing"]
+        for c in children:
+            c.attempts = [dict(a) for a in known[-1:]]
+        data["by_files"] = bool(children)
+    elif chunk.kind:
+        known = [a for a in chunk.attempts if a.get("kind") == "test_first" and a.get("outcome") == "failing"]
+        for c in children:
+            c.kind, c.allow, c.tests, c.layer, c.body = chunk.kind, list(chunk.allow), list(chunk.tests), \
+                chunk.layer, chunk.body
+            c.test_check, c.keep_green = chunk.test_check, True
+            if c.check == chunk.check or not c.check:
+                c.check = chunk.check
+            c.attempts = [dict(a) for a in known[-1:]]  # the tests already exist and fail: no test-first again
+    record.save_split(job.job_id, chunk.n, data, children)
     return (children if len(children) >= 2 else []), None
 
 
@@ -423,6 +644,31 @@ def _settle(job: _Job, chunk: Chunk, res: adin.AdinResult) -> str | None:
 
 def _is_child(chunk: Chunk) -> bool:
     return "." in chunk.n
+
+
+# a plan chunk this big is split by its files before any run (48k context): every chunk that thrashed had 20+
+# files and ~29k+ tokens of them, and none that went green on its own had 20 files
+UPFRONT_SPLIT_FILES, UPFRONT_SPLIT_TOKENS = 20, 28000
+
+
+def _too_big(job: _Job, chunk: Chunk) -> str | None:
+    """Why the chunk's files cannot fit one context together, or None. Only a chunk the file split can cut."""
+    files = list(dict.fromkeys(chunk.tests + chunk.files))
+    if len(files) < UPFRONT_SPLIT_FILES or not plan_mod.split_by_files(chunk):
+        return None
+    tokens = 0
+    for f in files:
+        try:
+            tokens += len((job.ws.cwd / f).read_text(errors="replace")) // 4
+        except OSError:
+            pass
+    if tokens < UPFRONT_SPLIT_TOKENS:
+        return None
+    return f"too big for one context ({len(files)} files, ~{tokens // 1000}k tokens)"
+
+
+def _splittable(chunk: Chunk, used: set[str]) -> bool:
+    return "split" not in used and not _is_child(chunk)
 
 
 def _used_rungs(chunk: Chunk) -> set[str]:
@@ -489,6 +735,20 @@ def _run_chunk(job: _Job, chunk: Chunk, answer: str | None = None) -> str:
             return outcome
     used = _used_rungs(chunk)
 
+    if answer is None and "execute" not in used:
+        stop = _test_first(job, chunk)
+        if stop:
+            return stop
+
+    big = None
+    if answer is None and "execute" not in used and chunk.kind and _splittable(chunk, used):
+        big = _too_big(job, chunk)
+    if big:  # a first run that would thrash for minutes: split before it
+        for rung in ("execute", "replan"):
+            chunk.attempts.append({"kind": "rung", "rung": rung, "outcome": f"skipped: {big}"})
+        job.save_state()
+        used |= {"execute", "replan"}
+
     if "execute" not in used:
         plan_file = None
         if chunk.needs_thinking:
@@ -499,7 +759,13 @@ def _run_chunk(job: _Job, chunk: Chunk, answer: str | None = None) -> str:
         if outcome:
             return outcome
 
-    # a. replan with the failure, then execute again
+    # a. replan with the failure, then execute again; a run stopped on context thrash skips it: the chunk's files
+    # do not fit one context, a new plan for the same chunk cannot change that, and the split rung can
+    thrash = bool(big) or str(data.get("check", "")).startswith(THRASH_NOTE)
+    if "replan" not in used and thrash and _splittable(chunk, used):
+        chunk.attempts.append({"kind": "rung", "rung": "replan", "outcome": "skipped: context thrash"})
+        job.save_state()
+        used.add("replan")
     if "replan" not in used:
         brief = _failure_brief(job, chunk, data, "replan-brief.md")
         plan_file, infra = _think(job, chunk, brief, "replan", "replan-plan.md")
@@ -513,10 +779,11 @@ def _run_chunk(job: _Job, chunk: Chunk, answer: str | None = None) -> str:
             if outcome:
                 return outcome
 
-    # b. split into 2-4 children, run in its place (children are never split again)
-    if "split" not in used and not _is_child(chunk):
+    # b. split into 2-4 children, run in its place (children are never split again); a plan chunk's children
+    # keep its kind, allow list and tests, so a task too big for one context still runs as smaller steps
+    if _splittable(chunk, used):
         brief = _failure_brief(job, chunk, data, "split-brief.md")
-        children, infra = _split(job, chunk, brief)
+        children, infra = _split(job, chunk, brief, by_files=thrash and bool(chunk.kind))
         if infra:
             return pending(infra)
         if children:
@@ -557,6 +824,10 @@ def _settle_parent(job: _Job, chunk: Chunk) -> None:
 
 def _red_note(chunk: Chunk) -> str:
     runs = chunk.runs()
+    if not runs:
+        tf = [a for a in chunk.attempts if a.get("kind") == "test_first"]
+        if tf:
+            return f"chunk {chunk.n} gave up in test-first: {tf[-1].get('why')}"
     last = runs[-1] if runs else {}
     return f"chunk {chunk.n} gave up (adin exit {last.get('exit_code')}, {last.get('outcome')})"
 
@@ -607,9 +878,207 @@ def _final_check(job: _Job) -> tuple[int | None, list[str]]:
     return rc, before
 
 
+def _covered_final(job: _Job) -> tuple[int, list[str]] | None:
+    """(0, dirt) without a run when the job's only chunk just went green on a check that contains the
+    final check, on the tree that is HEAD now (its run committed and nothing changed since); else None."""
+    if len(job.chunks) != 1 or job.parents:
+        return None
+    c = job.chunks[0]
+    runs = c.runs()
+    if c.status != "green" or not runs or runs[-1].get("outcome") != "green" or job.cfg.check not in c.check:
+        return None
+    if not runs[-1].get("commit") or runs[-1]["commit"] != job.ws.head():
+        return None
+    dirty = [p for p in job.ws.dirty() if p not in job.check_artifacts]
+    return None if dirty else (0, [])
+
+
 def _branch_empty(job: _Job) -> bool:
     """The committed branch diff (base..HEAD) is empty."""
     return not job.ws.diff_range(job.ws.base).strip()
+
+
+REVIEW_ROUNDS, REVIEW_ROUNDS_MAX = 3, 5
+ROUTED_ROLES = ("conventions", "code")  # flow review is advisory: reported, never sent back
+ABOUT_TESTS = re.compile(r"\b(untested|test coverage|(missing|no|weak|lacks?|insufficient) "
+                         r"(unit )?(tests?|assertions?)|(unit )?tests? (is|are) (missing|weak))\b", re.I)
+LESSON_CHARS = 160
+_DIFF_FILE = re.compile(r"^\+\+\+ b/(.+)$", re.M)
+
+
+def _review_rounds(job: _Job) -> int:
+    """`review_rounds` of .adin/harness.json, clamped to 1..5 (default 3)."""
+    n = plan_mod.load_config(job.ws.source).get("review_rounds")
+    if isinstance(n, bool) or not isinstance(n, int):
+        return REVIEW_ROUNDS
+    return max(1, min(REVIEW_ROUNDS_MAX, n))
+
+
+def _message(f: dict) -> str:
+    return " ".join(str(f.get("message") or f.get("claim") or "").split())
+
+
+def _key(f: dict) -> tuple:
+    return f.get("file"), f.get("rule_id") or _message(f)
+
+
+def _routable(f: dict) -> bool:
+    return f.get("role") in ROUTED_ROLES and f.get("severity") == "important"
+
+
+def _review_diff(job: _Job, rev: str, name: str) -> tuple[list[dict], int, str]:
+    """Every reviewer over the diff rev..HEAD → (findings tagged with their role, reviewers that
+    answered, why the others did not). A role that is off for the tier (exit 4) is skipped silently."""
+    p = job.dir / f"review{name}.diff"
+    p.write_text(job.ws.diff_range(rev))
+    findings, answered, notes = [], 0, []
+    for role in adin.REVIEW_ROLES:
+        res = adin.review(p, job.ws.cwd, role)
+        found = res.data.get("findings")
+        if res.exit_code == 4:
+            continue
+        if res.ok and isinstance(found, list):
+            answered += 1
+            findings += [{**f, "role": role} for f in found if isinstance(f, dict)]
+        else:
+            why = res.data.get("message") or res.data.get("note") or res.stderr_tail or f"exit {res.exit_code}"
+            notes.append(" ".join(str(why).split())[:200])
+    return findings, answered, "; ".join(notes)
+
+
+def _route(job: _Job, todo: list[dict]) -> dict[str, tuple[list[str], list[dict]]]:
+    """Findings per executor: `unit-test` (a test file, or a finding about missing or weak tests)
+    or `code`, each with the files that executor may touch."""
+    groups: dict[str, tuple[list[str], list[dict]]] = {"code": ([], []), "unit-test": ([], [])}
+    protected = set(_protected(job))
+    for f in todo:
+        file = str(f.get("file") or "")
+        if plan_mod.is_test_file(file):
+            kind, allow = "unit-test", [file]
+        elif ABOUT_TESTS.search(_message(f)):
+            tests = next((c.tests for c in job.chunks + job.parents if file in c.files and c.tests), None)
+            tests = [t for t in tests or [] if t not in protected]
+            kind = "unit-test"
+            allow = list(tests or [f"{posixpath.dirname(file) or '.'}/__tests__/**"])
+        else:
+            kind, allow = "code", [file]
+        f["executor"], f["allow"] = kind, allow
+        allows, items = groups[kind]
+        allows += [a for a in allow if a not in allows]
+        items.append(f)
+    return {k: v for k, v in groups.items() if v[1]}
+
+
+def _touched(f: dict, files: set[str]) -> bool:
+    """The round changed the finding's file, or a file its executor was allowed to edit."""
+    return any(t == f.get("file") or any(fnmatchcase(t, a) for a in f.get("allow") or []) for t in files)
+
+
+def _finding_line(f: dict) -> str:
+    rule = f" [{f['rule_id']}]" if f.get("rule_id") else ""
+    return f"{f.get('file')}:{f.get('line')}{rule} {_message(f)}"
+
+
+def _round_brief(job: _Job, n: int, kind: str, items: list[dict], earlier: list[dict]) -> Path:
+    """The job brief, this round's findings for the executor, and what happened to earlier rounds."""
+    lines = [job.cfg.brief.rstrip(), "", f"# Review findings to fix (round {n})",
+             *(f"- {_finding_line(f)}" for f in items)]
+    if earlier:
+        lines += ["", "# Earlier review rounds"]
+        for r in earlier:
+            lines.append(f"Round {r['n']} ({r['outcome']}):")
+            lines += [f"- {_finding_line(f)} -> {f.get('fate', '?')}" for f in r["findings"]]
+    p = job.dir / "review" / f"round-{n}-{kind}.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("\n".join(lines) + "\n")
+    return p
+
+
+def _fix_round(job: _Job, n: int, todo: list[dict], rec: dict, earlier: list[dict]) -> bool:
+    """One executor run per group, each committed; True when something was committed."""
+    committed = False
+    for kind, (allow, items) in _route(job, todo).items():
+        rec["routed"][kind] = len(items)
+        flag = "fix" if kind == "code" else "add-test"
+        goal = ("address the review findings listed in the brief" if kind == "code"
+                else "add or strengthen the tests the review findings ask for")
+        res = _call(job, adin.run, goal, job.cfg.check, job.ws.cwd,
+                    brief_file=_round_brief(job, n, kind, items, earlier),
+                    label=f"{job.job_id}/review{n}/{kind}", kind=flag, allow=allow,
+                    hints=_existing(job, allow) if kind == "unit-test" else None)
+        if res.exit_code == 130:
+            _adin_stop(job, res, res.data.get("unrestored"))
+        if not res.ok:
+            rec["outcome"] = "unavailable" if res.exit_code in INFRA else "red"
+            if res.exit_code in INFRA or res.exit_code == 4:
+                break
+            continue
+        if job.ws.commit(f"harness review {n}: {kind}", job.check_artifacts):
+            committed = True
+    return committed
+
+
+def _lessons(fixed: list[dict]) -> list[str]:
+    return [f"{f['rule_id']}: {_message(f)}"[:LESSON_CHARS] if f.get("rule_id") else _message(f)[:LESSON_CHARS]
+            for f in fixed]
+
+
+def _review_loop(job: _Job) -> dict:
+    """Review the whole diff; send each important convention/code finding back to an executor,
+    re-check and re-review, up to `review_rounds` times. Never fails the job: a round whose fix
+    turns the final check red is rolled back and ends the loop with the findings open."""
+    found, answered, note = _review_diff(job, job.ws.base, "")
+    if not answered:
+        return {"available": False, "findings": [], "note": note or "no reviewer is on for this tier",
+                "rounds": [], "passed": False, "open": []}
+    rounds: list[dict] = []
+    protected = set(_protected(job))
+    for n in range(1, _review_rounds(job) + 1):
+        todo = [f for f in found if _routable(f) and f.get("file") not in protected]
+        if not todo:
+            break
+        rec = {"n": n, "findings": todo, "routed": {"code": 0, "unit-test": 0}, "outcome": ""}
+        rounds.append(rec)
+        start = job.ws.head()
+        try:
+            committed = _fix_round(job, n, todo, rec, rounds[:-1])
+            if committed:
+                rc, _ = _final_check(job)
+        except _TimedOut:
+            job.ws.reset_to(start)
+            rec["outcome"] = "timed_out"
+            break
+        if not committed:
+            rec["outcome"] = rec["outcome"] or "no_change"
+            for f in todo:
+                f["fate"] = "not changed"
+            break
+        if rc != 0:
+            job.ws.reset_to(start)
+            rec["outcome"] = "rolled_back"
+            for f in todo:
+                f["fate"] = "rolled back"
+            break
+        fresh, answered, note = _review_diff(job, start, f"-{n}")
+        if not answered:
+            rec["outcome"] = "fixed, re-review unavailable"
+            break
+        touched = set(_DIFF_FILE.findall(job.ws.diff_range(start)))
+        gone = {_key(f) for f in todo if _touched(f, touched)} - {_key(f) for f in fresh}
+        fixed = [f for f in todo if _key(f) in gone]
+        for f in todo:
+            f["fate"] = ("fixed" if _key(f) in gone else "still open" if _touched(f, touched)
+                         else "not changed")
+        rec["outcome"] = "fixed" if fixed else "no_progress"
+        lessons = _lessons(fixed)[:3]
+        if lessons:
+            adin.add_notes(lessons, job.cfg.cwd, job.job_id)
+            rec["lessons"] = lessons
+        seen = {_key(f) for f in fresh}
+        found = fresh + [f for f in found if not _touched(f, touched) and _key(f) not in seen]
+    open_ = [f for f in found if _routable(f) and f.get("file") not in protected]
+    return {"available": True, "findings": found, "note": "", "rounds": rounds,
+            "passed": not open_, "open": open_}
 
 
 def _finish_checked(job: _Job, rc: int | None, dirty: list[str]) -> JobResult:
@@ -624,6 +1093,8 @@ def _finish_checked(job: _Job, rc: int | None, dirty: list[str]) -> JobResult:
     if _branch_empty(job):
         return job.finish("red", "no change: every chunk was green but the branch diff is empty")
     # the only green exit: a harness-run final check just passed, and the diff is non-empty
+    if job.cfg.plan_file:
+        job.review = _review_loop(job)
     return job.finish("green")
 
 
@@ -632,7 +1103,7 @@ def _complete(job: _Job, answer: str | None = None) -> JobResult:
     outcome = _run_from_index(job, answer)
     if outcome != "green":
         return job.finish(outcome, _stop_note(job, outcome))
-    rc, dirty = _final_check(job)
+    rc, dirty = _covered_final(job) or _final_check(job)
     if rc != 0 and not _has_gap(job):
         gap = Chunk(n="gap", goal="Make the check pass: " + job.cfg.task, check=job.cfg.check,
                     needs_thinking=True, keep_green=False)
@@ -655,6 +1126,7 @@ def _body(job: _Job, answer: str | None = None) -> JobResult:
             return job.finish("env_broken", str(e))
         before = job.ws.dirty()
         rc, out = run_check(job.cfg.check, job.ws.cwd)
+        _save_red(job.dir / "baseline.out", rc, out)
         # the baseline is the final check too: what it writes is never committed either
         job.check_artifacts = sorted(set(job.check_artifacts)
                                      | {p for p in job.ws.untracked() if p not in before})

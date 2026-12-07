@@ -10,7 +10,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-from . import job, paths, record, report, stats, workspace
+from . import job, paths, plan, record, report, stats, workspace
 from .chunks import Chunk
 from .job import EXIT_CODES, JobConfig, JobResult, NoSuchJob
 
@@ -56,6 +56,7 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("--wait", default="30m")
     r.add_argument("--timeout", default="2h")
     r.add_argument("--submitter", default="claude")
+    r.add_argument("--plan", default="", help="superpowers plan.md: chunks come from its tasks, ordered by layer")
     r.add_argument("--json", action="store_true")
     s = sub.add_parser("resume", help="continue a stopped job")
     s.add_argument("id")
@@ -79,6 +80,20 @@ def _brief(text: str) -> str:
         return Path(text[1:]).read_text()
     except OSError as e:
         raise UsageError(f"cannot read brief file {text[1:]}: {e.strerror or e}") from None
+
+
+def _plan(arg: str) -> str:
+    """Absolute path of a readable plan with at least one task ("" without --plan)."""
+    if not arg:
+        return ""
+    p = Path(arg).resolve()
+    try:
+        tasks = plan.parse(p.read_text())
+    except OSError as e:
+        raise UsageError(f"cannot read plan file {arg}: {e.strerror or e}") from None
+    if not tasks:
+        raise UsageError(f"no tasks in {arg} (expected '### Task N: ...' or '## ' headings)")
+    return str(p)
 
 
 class _Term:
@@ -120,7 +135,7 @@ def _view(job_id: str) -> JobResult:
         branch=st["workspace"]["branch"], worktree=st["workspace"]["path"],
         diff_path=final.get("diff_path") or str(d / "diff"),
         question=final.get("question") or st.get("question"), note=final.get("note", ""),
-        seconds=final.get("seconds", 0.0), check=st["cfg"]["check"])
+        seconds=final.get("seconds", 0.0), check=st["cfg"]["check"], review=final.get("review"))
 
 
 def _age(seconds: float) -> str:
@@ -181,7 +196,7 @@ def _dispatch(a) -> int:
     if a.cmd == "run":
         cfg = JobConfig(task=a.task, check=a.check, cwd=Path(a.repo), brief=_brief(a.brief),
                         submitter=a.submitter, wait_s=parse_duration(a.wait),
-                        timeout_s=parse_duration(a.timeout))
+                        timeout_s=parse_duration(a.timeout), plan_file=_plan(a.plan))
         with _Term():
             return _emit(job.run_job(cfg), a.json)
     if a.cmd == "resume":
