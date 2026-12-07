@@ -261,7 +261,8 @@ class JobTests(JobCase):
     def test_final_check_artifact_does_not_block_green(self):
         repo = calc_repo()
         check = FINAL + " && date > stray.txt"
-        res = self.run_job([decompose([{"goal": "fix calc", "check": check}]),
+        # the chunk checks less than the job does, so the harness runs the final check itself
+        res = self.run_job([decompose([{"goal": "fix calc", "check": FINAL}]),
                             green_run("r1", {"calc.py": FIXED})], repo, check=check)
         self.assertEqual((res.outcome, res.exit_code), ("green", 0), res.note)
         wt = Path(res.worktree)
@@ -271,6 +272,15 @@ class JobTests(JobCase):
         self.assertNotIn("stray.txt", committed)
         self.assertIn("stray.txt", self.state["check_artifacts"])
         self.assertNotIn("stray.txt", (self.jdir / "diff").read_text())
+
+    def test_final_check_skipped_when_the_only_chunk_just_ran_it(self):
+        repo = calc_repo()
+        check = "date >> runs.txt; " + FINAL
+        res = self.run_job([decompose([{"goal": "fix calc", "check": check}]),
+                            green_run("r1", {"calc.py": FIXED})], repo, check=check)
+        self.assertEqual((res.outcome, res.exit_code), ("green", 0), res.note)
+        runs = (Path(res.worktree) / "runs.txt").read_text().splitlines()
+        self.assertEqual(len(runs), 1)  # the baseline only: the chunk's green run covered the final check
 
     def test_unrestored_files_end_the_job_red(self):
         repo = calc_repo()

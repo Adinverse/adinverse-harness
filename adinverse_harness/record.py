@@ -64,6 +64,14 @@ def save_attempt(job_id: str, chunk, attempt_no: int, adin_result) -> Path:
     return p
 
 
+def save_test_first(job_id: str, chunk, attempt_no: int, agent_result) -> Path:
+    p = chunk_dir(job_id, chunk.n) / "test-first" / f"{attempt_no}.json"
+    _write_json(p, {"n": chunk.n, "attempt": attempt_no, "check": chunk.test_check,
+                    "run_id": agent_result.data.get("run_id"), "exit_code": agent_result.exit_code,
+                    "report": agent_result.data, "stderr_tail": agent_result.stderr_tail})
+    return p
+
+
 def save_state(job_id: str, state: dict) -> None:
     _write_json(paths.job_dir(job_id) / "state.json", state)
 

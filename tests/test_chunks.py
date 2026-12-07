@@ -86,3 +86,24 @@ class ChunkTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChunkStepsTests(unittest.TestCase):
+    def test_small_chunk_keeps_the_base_budget(self):
+        from adinverse_harness.job import chunk_steps
+        self.assertEqual(chunk_steps(60, Chunk("1", "g", "vitest run a.test.ts", files=["a.ts"])), 60)
+
+    def test_budget_grows_with_files_and_tests(self):
+        from adinverse_harness.job import chunk_steps
+        c = Chunk("1", "g", "vitest run x", files=["a.ts", "b.ts", "c.ts"], allow=["index.ts"], tests=["a.test.ts", "b.test.ts"])
+        self.assertEqual(chunk_steps(60, c), 60 + 10 * 3)  # 5 units, 2 free
+
+    def test_tests_in_the_check_count_when_none_are_listed(self):
+        from adinverse_harness.job import chunk_steps
+        c = Chunk("1", "g", "vitest run src/a.test.tsx src/b.test.tsx src/c.spec.ts", files=["a.tsx"])
+        self.assertEqual(chunk_steps(60, c), 80)
+
+    def test_budget_is_capped(self):
+        from adinverse_harness.job import chunk_steps
+        c = Chunk("1", "g", "x", files=[f"f{i}.ts" for i in range(30)])
+        self.assertEqual(chunk_steps(60, c), 120)

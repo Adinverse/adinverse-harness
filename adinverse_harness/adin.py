@@ -61,8 +61,8 @@ def _stop(proc: subprocess.Popen) -> AdinResult | None:
             return None
 
 
-def _invoke(args: list[str], repo: Path) -> AdinResult:
-    cmd = [paths.adin_bin(), *args, "--json", "--wait", "1m"]
+def _invoke(args: list[str], repo: Path, wait: bool = True) -> AdinResult:
+    cmd = [paths.adin_bin(), *args, "--json"] + (["--wait", "1m"] if wait else [])
     try:
         proc = subprocess.Popen(
             cmd, cwd=str(repo), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -104,8 +104,27 @@ def plan(goal: str, repo: Path, *, check: str | None = None,
 
 def run(goal: str, check: str, repo: Path, *, brief_file: Path | None = None,
         plan_file: Path | None = None, label: str = "",
-        timeout_s: int | None = None) -> AdinResult:
+        timeout_s: int | None = None, kind: str | None = None,
+        allow: list[str] | None = None, hints: list[str] | None = None,
+        protect: list[str] | None = None, steps: int | None = None,
+        baseline_red: bool = False, baseline_out: Path | None = None, may_skip: bool = False) -> AdinResult:
     args = ["run", goal, "--check", check]
+    if may_skip:
+        args.append("--may-skip")
+    if baseline_red:
+        args.append("--baseline-red")
+        if baseline_out is not None:
+            args += ["--baseline-out", str(baseline_out)]
+    if kind:
+        args += ["--kind", kind]
+    for g in allow or []:
+        args += ["--allow", g]
+    for g in protect or []:
+        args += ["--protect", g]
+    if steps:
+        args += ["--steps", str(steps)]
+    for h in hints or []:
+        args += ["--hint", h]
     if plan_file is not None:
         args += ["--plan-file", str(plan_file)]
     _common(args, brief_file, label, timeout_s)
@@ -117,3 +136,19 @@ def resume(run_id: str, answer: str, repo: Path, *, label: str = "",
     args = ["run", "--resume", run_id, "--answer", answer]
     _common(args, None, label, timeout_s)
     return _invoke(args, repo)
+
+
+REVIEW_ROLES = ("conventions", "code", "flow")
+
+
+def review(diff_file: Path, repo: Path, role: str = "conventions") -> AdinResult:
+    """`adin review --<role> --diff <file>`: read-only, no --wait (the model is not queued).
+
+    Exit 4 means the role is off for the machine's tier.
+    """
+    return _invoke(["review", f"--{role}", "--diff", str(diff_file)], repo, wait=False)
+
+
+def add_notes(lessons: list[str], repo: Path, run_id: str) -> AdinResult:
+    """`adin notes add`: lessons every later adin run in the repo reads."""
+    return _invoke(["notes", "add", *lessons, "--repo", str(repo), "--run-id", run_id], repo, wait=False)
