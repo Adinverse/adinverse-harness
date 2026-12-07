@@ -93,6 +93,10 @@ class Workspace:
         return _git(["diff", "--no-ext-diff", "--no-color", rev, "HEAD",
                      *_pathspec(self.excluded)], self.path)
 
+    def reset_to(self, rev: str) -> None:
+        """Drop every commit after rev (tracked files only: untracked check output stays)."""
+        _git(["reset", "-q", "--hard", rev], self.path)
+
     def commits_since(self, rev: str) -> list[str]:
         return _git(["rev-list", "--reverse", f"{rev}..HEAD"], self.path).split()
 
@@ -255,12 +259,42 @@ def _scan(source: Path) -> tuple[list[str], list[str]]:
     return sorted(links), sorted(envs)
 
 
+NM_SKIP = (".cache", ".vite")  # per-checkout caches: the job worktree builds its own
+
+
+def _nm_entry(ws: Workspace, src: Path, dst: Path) -> None:
+    """A workspace package (a link into the source repo outside node_modules, e.g. @scope/lib -> packages/lib)
+    points at the job worktree's copy, so tests see the job's own edits to that package."""
+    target = Path(os.path.realpath(src))
+    try:
+        rel = target.relative_to(Path(os.path.realpath(ws.source)))
+    except ValueError:
+        rel = None
+    os.symlink(ws.path / rel if src.is_symlink() and rel is not None and "node_modules" not in rel.parts else src, dst)
+
+
+def _link_node_modules(ws: Workspace, src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True)
+    for entry in sorted(src.iterdir()):
+        if entry.name in NM_SKIP:
+            continue
+        if entry.name.startswith("@") and entry.is_dir() and not entry.is_symlink():
+            (dst / entry.name).mkdir()
+            for sub in sorted(entry.iterdir()):
+                _nm_entry(ws, sub, dst / entry.name / sub.name)
+        else:
+            _nm_entry(ws, entry, dst / entry.name)
+
+
 def _link(ws: Workspace, rel: str) -> bool:
     src, dst = ws.source / rel, ws.path / rel
     if not src.exists() or dst.exists() or dst.is_symlink() or not _dst_ok(dst, ws.path):
         return False
     dst.parent.mkdir(parents=True, exist_ok=True)
-    os.symlink(src, dst)
+    if src.name == "node_modules" and src.is_dir() and not src.is_symlink():
+        _link_node_modules(ws, src, dst)
+    else:
+        os.symlink(src, dst)
     return True
 
 
