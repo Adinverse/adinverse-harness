@@ -238,6 +238,23 @@ class BuildCase(unittest.TestCase):
         self.assertEqual([sorted(p.files) for p in parts],
                          [sorted([f"{m}/{k}.tsx", f"{r}/{k}-field.tsx"]) for k in ("phase", "step", "task")])
 
+    def test_split_by_files_ends_with_the_files_the_tests_import(self):
+        import tempfile
+        m = "a/forms"
+        files = [f"{m}/one.tsx", f"{m}/two.tsx", "a/lib/x.tsx", "a/lib/y.tsx", "a/lib/z.tsx", "a/lib/w.tsx"]
+        test = f"{m}/__tests__/forms.test.tsx"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for f in files + [test]:
+                (root / f).parent.mkdir(parents=True, exist_ok=True)
+                (root / f).write_text("export {}\n")
+            (root / test).write_text("import { P } from '../one'\nimport { S } from '../two'\n")
+            t = plan.Task("1", "Edit", modify=files, test=[test])
+            [c] = plan.build_chunks([t], "FINAL", {"lint_cmd": "lint {files}"})
+            parts = plan.split_by_files(c, {"lint_cmd": "lint {files}"}, 4, root)
+        self.assertEqual(sorted(parts[-1].files), [f"{m}/one.tsx", f"{m}/two.tsx"])
+        self.assertEqual((parts[-1].check, parts[-1].allow), (c.check, c.allow))
+
     def test_split_by_files_needs_four_source_files(self):
         t = plan.Task("1", "x", create=["a/x.ts", "b/y.ts", "c/z.ts"])
         [c] = plan.build_chunks([t], "F")

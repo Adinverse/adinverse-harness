@@ -305,6 +305,11 @@ def split_by_files(chunk: Chunk, cfg: dict | None = None, max_parts: int = 4, ro
         groups[lo:hi + 1] = [groups[lo] + groups[hi]]
     if len(groups) < 2:
         return []
+    tests = list(dict.fromkeys([f for f in chunk.files if is_test_file(f)] + list(chunk.tests)))
+    tested = {b for a, b in _import_links(tests + source, root) if a in tests and b in parent}
+    # the files the tests import go last: only the last part keeps the tests as its check (a part checked by lint
+    # alone may leave its files unchanged, and the last part would be left with every failure)
+    groups.sort(key=lambda g: sum(f in tested for f in g))
     lint_tpl = (cfg or {}).get("lint_cmd") or ""
     lint_ext = _lint_ext(cfg or {})
     index_file = str((cfg or {}).get("index_file") or "")

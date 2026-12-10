@@ -183,6 +183,26 @@ class JobTests(JobCase):
         self.assertEqual(len(res.chunks), 1)
         self.assertEqual(res.chunks[0].goal, "fix calc")
 
+    def test_plan_decisions_reach_the_job_report(self):
+        from adinverse_harness import report
+        repo = calc_repo()
+        dec = [{"decision": "Name field like the status field", "basis": "pattern", "from": "status.py"}]
+        script = [
+            decompose([]),
+            decompose([]),
+            {"cmd": "plan", "exit": 0, "json": {"run_id": "p1", "outcome": "planned", "plan": "do it",
+                                                "decisions": dec, "questions": ["which dialog?"]}},
+            green_run("r1", {"calc.py": FIXED}),
+        ]
+        res = self.run_job(script, repo)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual(res.decisions, [dict(dec[0], chunk="1")])
+        self.assertEqual(res.questions, ["which dialog?"])
+        text = report.render_text(res)
+        self.assertIn("decided: Name field like the status field (pattern: status.py)", text)
+        self.assertIn("? unanswered: which dialog?", text)
+        self.assertEqual(report.to_dict(res)["decisions"], res.decisions)
+
     def test_env_broken_baseline(self):
         repo = calc_repo()
         res = self.run_job([], repo, check="definitely-not-a-command")

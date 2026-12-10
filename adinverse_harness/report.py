@@ -37,6 +37,8 @@ def to_dict(res) -> dict:
                    for c in res.chunks],
         "remaining": remaining(res),
         "question": res.question, "note": res.note, "seconds": round(res.seconds, 1),
+        "decisions": list(getattr(res, "decisions", []) or []),
+        "questions": list(getattr(res, "questions", []) or []),
     }
     if res.review is not None:
         d["review"] = res.review
@@ -110,6 +112,10 @@ def render_text(res) -> str:
         tail.append(f"question: {_one_line(res.question, 300)}")
     if res.note:
         tail.append(f"note: {_one_line(res.note, 300)}")
+    decided = [f"decided: {_one_line(d.get('decision', ''), 160)} ({d.get('basis') or 'pattern'}: "
+               f"{_one_line(d.get('from', ''), 80)})" for d in getattr(res, "decisions", []) or []]
+    tail += _fit(decided, 6, "decisions")
+    tail += [f"? unanswered: {_one_line(q, 200)}" for q in (getattr(res, "questions", []) or [])[:3]]
     tail += _review_lines(res.review)
     tail += [f"branch: {res.branch}", f"worktree: {res.worktree}", f"diff: {res.diff_path}"]
     rest = []

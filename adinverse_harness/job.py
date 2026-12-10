@@ -37,6 +37,7 @@ class JobConfig:
     timeout_s: int = 7200
     max_chunks: int = 12
     plan_file: str = ""  # superpowers plan: chunks come from it, not from adin's decompose
+    spec: bool = False  # --spec: each plan task gets a read-only spec step (rules, conventions, patterns) first
 
 
 @dataclass
@@ -53,6 +54,8 @@ class JobResult:
     seconds: float = 0.0
     check: str = ""  # the job's final check (the report names it when only it is left)
     review: dict | None = None  # review loop of a plan job (rounds, open findings): never fails a job
+    decisions: list[dict] = field(default_factory=list)  # choices planning took without asking: {decision, basis, from, chunk}
+    questions: list[str] = field(default_factory=list)  # planning questions nobody answered
 
 
 class NoSuchJob(Exception):
@@ -158,6 +161,9 @@ class _Job:
         self.check_artifacts: list[str] = []
         self.review: dict | None = None
         self.plan_paths: dict[str, str] = {}
+        self.specs: dict[str, str] = {}  # top-level chunk n -> its spec file (--spec)
+        self.decisions: list[dict] = []  # from each chunk's plan: the user reads them in the report
+        self.plan_questions: list[str] = []
         # split parent n -> questions its earlier parts asked (answered "a later part finishes it"); the last part
         # gets them in its brief
         self.part_questions: dict[str, list[str]] = {}
@@ -181,6 +187,7 @@ class _Job:
             "question": self.question, "plan_paths": self.plan_paths,
             "pending_answer": self.pending_answer, "pid": self.pid,
             "check_artifacts": self.check_artifacts, "part_questions": self.part_questions,
+            "decisions": self.decisions, "plan_questions": self.plan_questions, "specs": self.specs,
         })
 
     @classmethod
@@ -206,6 +213,9 @@ class _Job:
         job.saved_pid = st.get("pid")
         job.check_artifacts = list(st.get("check_artifacts") or [])
         job.part_questions = {k: list(v) for k, v in (st.get("part_questions") or {}).items()}
+        job.decisions = list(st.get("decisions") or [])
+        job.specs = dict(st.get("specs") or {})
+        job.plan_questions = list(st.get("plan_questions") or [])
         return job
 
     def chunk_row(self, chunk: Chunk) -> None:
@@ -225,6 +235,7 @@ class _Job:
             chunks=self.chunks, branch=self.ws.branch, worktree=str(self.ws.path),
             diff_path=str(self.dir / "diff"), question=self.question, note=note,
             seconds=self.clock() - self.start, check=self.cfg.check, review=self.review,
+            decisions=list(self.decisions), questions=list(self.plan_questions),
         )
 
     def refuse(self, note: str) -> JobResult:
@@ -393,15 +404,47 @@ def _save_red(path: Path, rc: int | None, out: str) -> str:
 PART_QUESTIONS_HEADER = "\n\n# Questions earlier parts of this task left open\n"
 
 
+SPEC_STEPS = 12  # the spec step looks up rules, conventions and patterns before it plans: more than a replan's 8
+SPEC_HEADER = "\n\n# Spec (written before any code, from the rules, conventions and patterns of this repo)\n"
+
+
+def _spec_of(job: _Job, chunk: Chunk) -> str:
+    """The spec text of the chunk's top-level task ("" without one)."""
+    p = job.specs.get(chunk.n.split(".", 1)[0])
+    try:
+        return Path(p).read_text().strip() if p else ""
+    except OSError:
+        return ""
+
+
+def _spec(job: _Job, chunk: Chunk) -> str | None:
+    """--spec, once per top-level plan task: `adin plan` with more steps; it settles open points by rule,
+    then convention, then pattern, and its decisions reach the report. Returns an infra outcome or None."""
+    if not job.cfg.spec or not chunk.kind or _is_child(chunk) or any(a.get("kind") == "spec" for a in chunk.attempts):
+        return None
+    p, infra = _think(job, chunk, _chunk_brief(job, chunk), "spec", "spec.md", steps=SPEC_STEPS)
+    if infra:
+        return infra
+    chunk.attempts.append({"kind": "spec", "outcome": "planned" if p else "no_plan"})
+    if p:
+        job.specs[chunk.n] = str(p)
+    job.save_state()
+    return None
+
+
 def _chunk_brief(job: _Job, chunk: Chunk) -> Path | None:
-    """The job brief, plus the plan task's own text for a plan chunk, plus, for the last part of a split, the
-    questions its earlier parts asked (otherwise the last part may guess the right change while the answer was dropped)."""
+    """The job brief, plus the plan task's own text for a plan chunk, plus its spec (--spec), plus, for the last part
+    of a split, the questions its earlier parts asked (otherwise the last part may guess the right change while the
+    answer was dropped)."""
     asked = [] if chunk.may_skip or not _is_child(chunk) else job.part_questions.get(chunk.n.rsplit(".", 1)[0], [])
-    if not chunk.body and not asked:
+    spec = _spec_of(job, chunk)
+    if not chunk.body and not asked and not spec:
         return job.brief_file
     text = job.cfg.brief
     if chunk.body:
         text += "\n\n# Plan task\n" + chunk.body + "\n"
+    if spec:
+        text += SPEC_HEADER + spec + "\n"
     if asked:
         text += PART_QUESTIONS_HEADER + "".join(f"- {q}\n" for q in asked)
     p = record.chunk_dir(job.job_id, chunk.n) / "brief.md"
@@ -546,10 +589,10 @@ def _attempt(job: _Job, chunk: Chunk, plan_file: Path | None,
 
 
 def _think(job: _Job, chunk: Chunk, brief_file: Path | None = None, stage: str = "plan",
-           name: str = "plan.md") -> tuple[Path | None, str | None]:
+           name: str = "plan.md", steps: int = 8) -> tuple[Path | None, str | None]:
     """`adin plan` for the chunk → (plan file or None, infra outcome or None)."""
     res = _call(job, adin.plan, chunk.goal, job.ws.cwd, chunk=chunk, check=chunk.check,
-                brief_file=brief_file or job.brief_file, label=f"{job.job_id}/{chunk.n}/{stage}")
+                brief_file=brief_file or job.brief_file, label=f"{job.job_id}/{chunk.n}/{stage}", steps=steps)
     _adin_stop(job, res)
     if res.exit_code in INFRA:
         return None, INFRA[res.exit_code]
@@ -558,7 +601,20 @@ def _think(job: _Job, chunk: Chunk, brief_file: Path | None = None, stage: str =
         return None, None
     p = record.save_plan(job.job_id, chunk.n, text, name)
     job.plan_paths[chunk.n] = str(p)
+    _keep_decisions(job, chunk, res.data)
     return p, None
+
+
+def _keep_decisions(job: _Job, chunk: Chunk, data: dict) -> None:
+    """The plan's own choices (rule, convention or pattern) and open questions, once each, for the report."""
+    for d in data.get("decisions") or []:
+        if isinstance(d, dict) and d.get("decision"):
+            row = {**{k: str(d.get(k, "")) for k in ("decision", "basis", "from")}, "chunk": chunk.n}
+            if not any(r["decision"] == row["decision"] for r in job.decisions):
+                job.decisions.append(row)
+    for q in data.get("questions") or []:
+        if isinstance(q, str) and q.strip() and q not in job.plan_questions:
+            job.plan_questions.append(q.strip())
 
 
 def _failure_brief(job: _Job, chunk: Chunk, data: dict, name: str) -> Path:
@@ -739,6 +795,9 @@ def _run_chunk(job: _Job, chunk: Chunk, answer: str | None = None) -> str:
         stop = _test_first(job, chunk)
         if stop:
             return stop
+        infra = _spec(job, chunk)
+        if infra:
+            return pending(infra)
 
     big = None
     if answer is None and "execute" not in used and chunk.kind and _splittable(chunk, used):
