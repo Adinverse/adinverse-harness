@@ -383,3 +383,32 @@ class CliPlanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpecStageTests(PlanJobCase):
+    """--spec: one read-only spec step per plan task before any code (rules, conventions, then patterns); its plan
+    and decisions go into the brief of every code run of that task, and its decisions into the job report."""
+
+    def test_spec_runs_after_test_first_and_reaches_the_brief(self):
+        dec = [{"decision": "Copy the status field", "basis": "pattern", "from": "status.tsx"}]
+        spec = {"cmd": "plan", "exit": 0, "expect": {"present": ["--steps", "12"]},
+                "json": {"run_id": "s1", "outcome": "planned", "plan": "Use the status field pattern.",
+                         "decisions": dec}}
+        spec2 = dict(spec, json=dict(spec["json"], run_id="s2"))
+        script = [add_test("t1", TYPE_TEST, TYPE_SRC), spec, feature("r1", TYPE_SRC, allow=[TYPE_SRC, f"{M}/types/index.ts"]),
+                  add_test("t2", SEC_TEST, SEC_SRC), spec2, feature("r2", SEC_SRC), *REVIEW_OK]
+        repo, plan = plan_repo()
+        Path(plan).write_text(PLAN)
+        res = self.run_job(script, repo, check=FINAL, plan_file=plan, spec=True)
+        self.assertEqual(res.outcome, "green", res.note)
+        self.assertEqual([a[0] for a in self.calls][:3], ["run", "plan", "run"])
+        self.assertIn("spec", self.calls[1][self.calls[1].index("--label") + 1])
+        brief = (self.jdir / "chunks" / "1" / "brief.md").read_text()
+        self.assertIn("# Spec", brief)
+        self.assertIn("Use the status field pattern.", brief)
+        self.assertEqual(res.decisions[0]["decision"], "Copy the status field")
+        self.assertIn("decided: Copy the status field (pattern: status.tsx)", report.render_text(res))
+
+    def test_without_spec_flag_no_spec_step(self):
+        repo, res = self.plan_job(self.full_script())
+        self.assertNotIn("plan", [a[0] for a in self.calls])

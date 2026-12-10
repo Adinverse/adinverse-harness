@@ -57,6 +57,8 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("--timeout", default="2h")
     r.add_argument("--submitter", default="claude")
     r.add_argument("--plan", default="", help="superpowers plan.md: chunks come from its tasks, ordered by layer")
+    r.add_argument("--spec", action="store_true",
+                   help="with --plan: a read-only spec step per task first (rules, conventions, patterns)")
     r.add_argument("--json", action="store_true")
     s = sub.add_parser("resume", help="continue a stopped job")
     s.add_argument("id")
@@ -196,7 +198,7 @@ def _dispatch(a) -> int:
     if a.cmd == "run":
         cfg = JobConfig(task=a.task, check=a.check, cwd=Path(a.repo), brief=_brief(a.brief),
                         submitter=a.submitter, wait_s=parse_duration(a.wait),
-                        timeout_s=parse_duration(a.timeout), plan_file=_plan(a.plan))
+                        timeout_s=parse_duration(a.timeout), plan_file=_plan(a.plan), spec=a.spec)
         with _Term():
             return _emit(job.run_job(cfg), a.json)
     if a.cmd == "resume":
